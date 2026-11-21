@@ -1,6 +1,6 @@
 # DigiMessBook production
 
-The React frontend is in `client/`. Supabase schema, migrations, and the super-admin Edge Function are in `supabase/`.
+The React frontend is in `client/`. Supabase schema, migrations, and Edge Functions are in `supabase/`.
 
 ## Production data
 
@@ -17,12 +17,14 @@ The production branch is `codex/production`. Vercel deploys commits pushed to th
 
 ## Supabase
 
-Apply migrations only to the dedicated production project and deploy the `super-admin` Edge Function. The function uses Supabase's built-in `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`; never expose the service-role key to the browser.
+Apply migrations only to the dedicated production project and deploy the `super-admin` and `mess-admin` Edge Functions. The functions use Supabase's built-in `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`; never expose the service-role key to the browser.
 
-Student accounts use their admission number as the initial password when one is present. Otherwise, the function reads `DEFAULT_STUDENT_PASSWORD` from the production Edge Function secrets. Keep that setting in Supabase, not in frontend code or Git. Student password resets from the admin dashboard use the same rule.
+Student accounts use their admission number as the initial password when one is present. Otherwise, the super-admin function reads `DEFAULT_STUDENT_PASSWORD` from the production Edge Function secrets. Keep that setting in Supabase, not in frontend code or Git. Student password resets from the admin dashboard use the same rule.
 
 Create the super-admin user in Supabase Auth and set its app metadata to `{"role":"super_admin"}`. The dashboard checks this role server-side.
 
-## Meal data
+## Meal and billing data
 
-The student dashboard supports the previous, current, and next month. New student records receive default meal rows for the supported date range. A monthly database job removes meal-day and mess-calendar rows older than the previous month. Admins can delete meal data for a selected month; the student account and audit history remain.
+The student dashboard supports the previous, current, and next month. New student records receive default meal rows for the supported date range. A monthly database job removes meal-day and mess-calendar rows older than the previous month. The retained boundary day preserves adjacent leave calculations. Admins can delete meal data for a selected month; the student account and audit history remain.
+
+Super admins can prepare and publish a monthly bill for each hostel. A published bill combines fixed items and a daily mess rate with each student's extras and fines. Students see the total and breakdown for published bill months. Billing tables start empty and do not change existing student or meal records.
