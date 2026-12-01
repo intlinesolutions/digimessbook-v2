@@ -584,10 +584,30 @@ svg { flex: 0 0 auto; }
 .summary-bill-line small { color: #849087; font-size: 10px; }
 .summary-bill-line.summary-bill-grand-total { border-bottom: 0; background: #f1f8ed; color: #294a33; font-weight: 750; }
 .summary-bill-line.summary-bill-grand-total b { color: var(--green-900); font-size: 14px; }
+.days-summary-details { display: grid; gap: 17px; margin-top: 19px; }
+.days-summary-section { display: grid; gap: 9px; }
+.days-summary-section h3 { margin: 0; color: #26372b; font-size: 14px; font-weight: 750; }
+.days-summary-rows, .days-summary-totals { overflow: hidden; border: 1px solid #e7ede6; border-radius: 14px; background: #fff; }
+.days-summary-row { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; min-height: 42px; padding: 11px 14px; border-bottom: 1px solid #eff2ee; color: #536258; font-size: 12px; line-height: 1.4; }
+.days-summary-row:last-child { border-bottom: 0; }
+.days-summary-row > b { flex: 0 0 auto; color: #3d5143; font-size: 13px; font-weight: 700; }
+.days-summary-row.is-muted { color: #879188; font-size: 11px; }
+.days-summary-adjustment { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; padding: 13px 14px; border: 1px solid #f0e6ce; border-radius: 13px; background: #fffaf0; color: #665638; font-size: 12px; line-height: 1.4; }
+.days-summary-adjustments { display: grid; gap: 7px; }
+.days-summary-adjustment.is-reduced { border-color: #f0ddda; background: #fff8f7; color: #79504a; }
+.days-summary-adjustment > span { display: grid; gap: 4px; }
+.days-summary-adjustment small { color: #8d8065; font-size: 10px; }
+.days-summary-adjustment > b { flex: 0 0 auto; color: #876311; font-size: 13px; white-space: nowrap; }
+.days-summary-adjustment.is-reduced > b { color: #a34c43; }
+.days-summary-adjustment.is-legacy { border-style: dashed; background: #f9faf7; }
+.days-summary-empty { margin: 0; padding: 13px 14px; border: 1px solid #e7ede6; border-radius: 13px; background: #f8faf7; color: #78847a; font-size: 12px; line-height: 1.45; }
+.days-summary-totals .days-summary-row.is-grand-total { border-bottom: 0; background: #eff8e9; color: #294a33; font-size: 13px; font-weight: 750; }
+.days-summary-totals .days-summary-row.is-grand-total > b { color: var(--green-900); font-size: 16px; }
 
 @media (max-width: 560px) {
   .summary-bill-amount { align-items: flex-start; flex-direction: column; gap: 7px; }
   .summary-bill-amount b { font-size: 20px; }
   .summary-bill-line { padding: 11px 12px; font-size: 11px; }
   .summary-bill-line small { display: block; margin-top: 3px; }
+  .days-summary-row, .days-summary-adjustment { padding-inline: 12px; }
 }

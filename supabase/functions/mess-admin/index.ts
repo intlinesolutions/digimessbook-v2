@@ -28,8 +28,22 @@ function errorMessage(error: unknown) {
 function isMissingMonthlyChargesTable(error: unknown) {
   const detail = error && typeof error === 'object' ? error as Record<string, unknown> : {};
   const message = String(detail.message || error || '').toLowerCase();
-  return detail.code === 'PGRST205'
+  return detail.code === 'PGRST205' || detail.code === '42P01'
     || (message.includes('schema cache') && message.includes('student_monthly_charges'));
+}
+
+function isMissingMonthlyBillsTable(error: unknown) {
+  const detail = error && typeof error === 'object' ? error as Record<string, unknown> : {};
+  const message = String(detail.message || error || '').toLowerCase();
+  return detail.code === 'PGRST205' || detail.code === '42P01'
+    || (message.includes('schema cache') && message.includes('monthly_bills'));
+}
+
+function isMissingFineTables(error: unknown) {
+  const detail = error && typeof error === 'object' ? error as Record<string, unknown> : {};
+  const message = String(detail.message || error || '').toLowerCase();
+  return detail.code === 'PGRST205'
+    || (message.includes('schema cache') && (message.includes('mess_fines') || message.includes('mess_fine_students')));
 }
 
 function fail(message: string, status = 400) {
@@ -98,14 +112,35 @@ function monthDates(month: string) {
 async function loadStudentMonth(student: any, month: string) {
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw fail('Choose a valid calendar month.');
   const { start, end, mealStart, mealEnd } = monthDates(month);
-  const [meals, closedDays] = await Promise.all([
+  const [meals, closedDays, billResult, chargesResult, fineResult] = await Promise.all([
     fetchAllRows((from, to) => adminDb.from('meal_days').select('meal_date,meal_code').eq('student_id', student.id)
       .gte('meal_date', mealStart).lte('meal_date', mealEnd).order('meal_date').range(from, to)),
     adminDb.from('mess_calendar').select('calendar_date,status').eq('tenant_id', student.tenant_id)
       .gte('calendar_date', start).lte('calendar_date', end),
+    adminDb.from('monthly_bills').select('id,bill_month,status,published_fixed_items,published_daily_rate')
+      .eq('tenant_id', student.tenant_id).eq('hostel_id', student.hostel_id).eq('bill_month', start).maybeSingle(),
+    adminDb.from('student_monthly_charges').select('extras_total,fine_days,fine_total')
+      .eq('student_id', student.id).eq('bill_month', start).maybeSingle(),
+    adminDb.from('mess_fine_students')
+      .select('mess_fines!inner(id,fine_name,adjustment_type,adjustment_value,direction,bill_month,status,created_at)')
+      .eq('student_id', student.id).eq('mess_fines.bill_month', start).eq('mess_fines.status', 'published'),
   ]);
   if (closedDays.error) throw closedDays.error;
-  return { student, meals, closedDays: closedDays.data || [] };
+  if (billResult.error && !isMissingMonthlyBillsTable(billResult.error)) throw billResult.error;
+  if (chargesResult.error && !isMissingMonthlyChargesTable(chargesResult.error)) throw chargesResult.error;
+  if (fineResult.error && !isMissingFineTables(fineResult.error)) throw fineResult.error;
+  return {
+    student, meals, closedDays: closedDays.data || [],
+    bill: billResult.error ? null : billResult.data,
+    charges: chargesResult.error ? { extras_total: 0, fine_days: 0, fine_total: 0 }
+      : (chargesResult.data || { extras_total: 0, fine_days: 0, fine_total: 0 }),
+    fineAdjustments: fineResult.error ? [] : (fineResult.data || [])
+      .map((row: any) => Array.isArray(row.mess_fines) ? row.mess_fines[0] : row.mess_fines)
+      .filter(Boolean).map((fine: any) => ({
+        id: fine.id, fineName: fine.fine_name, adjustmentType: fine.adjustment_type,
+        adjustmentValue: Number(fine.adjustment_value || 0), direction: fine.direction,
+      })),
+  };
 }
 
 function billableDayCount(mealsByDate: Map<string, string>, month: string) {
@@ -123,6 +158,133 @@ function billableDayCount(mealsByDate: Map<string, string>, month: string) {
       && mealsByDate.get(shiftDateKey(date, 1)) !== '----') total += 1;
   }
   return total;
+}
+
+function signedValue(value: number, direction: string) {
+  return direction === 'reduce' ? -value : value;
+}
+
+async function validateFineStudentIds(studentIds: unknown, hostelId: string) {
+  if (!Array.isArray(studentIds)) throw fail('Add at least one student to this fine.');
+  const ids = [...new Set(studentIds.map(id => String(id).trim()).filter(Boolean))];
+  if (ids.length !== studentIds.length) throw fail('A student has been added more than once.');
+  if (!ids.length) return ids;
+  const { data, error } = await adminDb.from('students').select('id').eq('hostel_id', hostelId).in('id', ids);
+  if (error) throw error;
+  if ((data || []).length !== ids.length) throw fail('One or more students are outside the selected hostel.', 403);
+  return ids;
+}
+
+function validateFineFields(body: Record<string, any>) {
+  const fineName = String(body.fineName || '').trim();
+  const adjustmentType = String(body.adjustmentType || '');
+  const direction = String(body.direction || '');
+  const adjustmentValue = Number(body.adjustmentValue);
+  if (fineName.length < 1 || fineName.length > 160) throw fail('Fine name must be between 1 and 160 characters.');
+  if (!['days', 'amount'].includes(adjustmentType)) throw fail('Choose whether the fine adjusts days or amount.');
+  if (!['add', 'reduce'].includes(direction)) throw fail('Choose whether to add or reduce the adjustment.');
+  if (!Number.isFinite(adjustmentValue) || adjustmentValue <= 0 || adjustmentValue > 1000000000) {
+    throw fail('Enter a positive fine value.');
+  }
+  if (adjustmentType === 'days' && !Number.isInteger(adjustmentValue)) throw fail('Fine day adjustments must be a whole number.');
+  return {
+    fine_name: fineName,
+    adjustment_type: adjustmentType,
+    direction,
+    adjustment_value: adjustmentType === 'days' ? adjustmentValue : Math.round(adjustmentValue * 100) / 100,
+  };
+}
+
+async function loadFineManagement(scope: { hostels: any[]; hostelIds: string[] }, hostelId: string, month: string) {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw fail('Choose a valid calendar month.');
+  const hostel = scope.hostels.find(item => item.id === hostelId);
+  if (!hostel) throw fail('That hostel is outside your access range.', 403);
+  const billMonth = `${month}-01`;
+  const [finesResult, billResult] = await Promise.all([
+    fetchAllRows((from, to) => adminDb.from('mess_fines').select('id,hostel_id,bill_month,fine_name,adjustment_type,adjustment_value,direction,status,created_at,updated_at')
+      .eq('hostel_id', hostelId).eq('bill_month', billMonth).order('created_at', { ascending: false }).range(from, to)),
+    adminDb.from('monthly_bills').select('status').eq('hostel_id', hostelId).eq('bill_month', billMonth).maybeSingle(),
+  ]);
+  const fineIds = finesResult.map(fine => fine.id);
+  const assignments = fineIds.length ? await fetchAllRows((from, to) => adminDb.from('mess_fine_students')
+    .select('fine_id,student_id,students(id,account_number,admission_number,full_name,room,academic_year,department)')
+    .in('fine_id', fineIds).range(from, to)) : [];
+  const assignmentsByFine = new Map<string, any[]>();
+  for (const assignment of assignments) {
+    if (!assignmentsByFine.has(assignment.fine_id)) assignmentsByFine.set(assignment.fine_id, []);
+    if (assignment.students) assignmentsByFine.get(assignment.fine_id)!.push(assignment.students);
+  }
+  return {
+    hostel,
+    month,
+    billStatus: billResult.error ? 'not_generated' : billResult.data?.status || 'not_generated',
+    fines: finesResult.map(fine => {
+      const students = assignmentsByFine.get(fine.id) || [];
+      return {
+        id: fine.id,
+        fineName: fine.fine_name,
+        adjustmentType: fine.adjustment_type,
+        adjustmentValue: Number(fine.adjustment_value),
+        direction: fine.direction,
+        status: fine.status,
+        createdAt: fine.created_at,
+        updatedAt: fine.updated_at,
+        studentCount: students.length,
+        students,
+        studentIds: students.map(student => student.id),
+      };
+    }),
+  };
+}
+
+async function getScopedFine(fineId: string, scope: { hostelIds: string[] }) {
+  if (!fineId) throw fail('Choose a fine first.');
+  const { data, error } = await adminDb.from('mess_fines').select('*').eq('id', fineId).in('hostel_id', scope.hostelIds).maybeSingle();
+  if (error) throw error;
+  if (!data) throw fail('Fine not found in your hostel access range.', 404);
+  return data;
+}
+
+async function saveFineAssignments(fineId: string, studentIds: string[]) {
+  const { data, error } = await adminDb.from('mess_fine_students').select('student_id').eq('fine_id', fineId);
+  if (error) throw error;
+  const current = new Set((data || []).map(row => row.student_id));
+  const desired = new Set(studentIds);
+  const toAdd = studentIds.filter(id => !current.has(id));
+  const toRemove = [...current].filter(id => !desired.has(id));
+  for (let index = 0; index < toAdd.length; index += 200) {
+    const { error: insertError } = await adminDb.from('mess_fine_students').insert(toAdd.slice(index, index + 200).map(studentId => ({ fine_id: fineId, student_id: studentId })));
+    if (insertError) throw insertError;
+  }
+  if (toRemove.length) {
+    const { error: deleteError } = await adminDb.from('mess_fine_students').delete().eq('fine_id', fineId).in('student_id', toRemove);
+    if (deleteError) throw deleteError;
+  }
+}
+
+async function loadFineDaysThisMonth(scope: { hostelIds: string[] }, billMonth: string) {
+  let fineDays = 0;
+  let available = true;
+  try {
+    const charges = await fetchAllRows((from, to) => adminDb.from('student_monthly_charges')
+      .select('fine_days,students!inner(hostel_id)').in('students.hostel_id', scope.hostelIds)
+      .eq('bill_month', billMonth).range(from, to));
+    fineDays += charges.reduce((sum, row) => sum + Number(row.fine_days || 0), 0);
+  } catch (error) {
+    if (isMissingMonthlyChargesTable(error)) available = false;
+    else throw error;
+  }
+  try {
+    const fines = await fetchAllRows((from, to) => adminDb.from('mess_fines')
+      .select('adjustment_type,adjustment_value,direction,mess_fine_students(student_id)')
+      .in('hostel_id', scope.hostelIds).eq('bill_month', billMonth).eq('status', 'published').range(from, to));
+    fineDays += fines.filter(fine => fine.adjustment_type === 'days').reduce((sum, fine) =>
+      sum + signedValue(Number(fine.adjustment_value || 0), fine.direction) * (fine.mess_fine_students || []).length, 0);
+  } catch (error) {
+    if (isMissingFineTables(error)) available = false;
+    else throw error;
+  }
+  return available ? fineDays : null;
 }
 
 async function loadDaysDownload(scope: { hostels: any[]; hostelIds: string[] }, month: string) {
@@ -144,26 +306,50 @@ async function loadDaysDownload(scope: { hostels: any[]; hostelIds: string[] }, 
   } catch (error) {
     if (!isMissingMonthlyChargesTable(error)) throw error;
   }
+  let fineRows = [];
+  try {
+    fineRows = await fetchAllRows((from, to) => adminDb.from('mess_fines')
+      .select('adjustment_type,adjustment_value,direction,mess_fine_students(student_id)')
+      .in('hostel_id', scope.hostelIds).eq('bill_month', `${month}-01`).eq('status', 'published').range(from, to));
+  } catch (error) {
+    if (!isMissingFineTables(error)) throw error;
+  }
   const mealsByStudent = new Map<string, Map<string, string>>();
   for (const meal of mealRows) {
     if (!mealsByStudent.has(meal.student_id)) mealsByStudent.set(meal.student_id, new Map());
     mealsByStudent.get(meal.student_id)!.set(meal.meal_date, String(meal.meal_code || '----').trim());
   }
   const chargesByStudent = new Map((chargeRows || []).map(row => [row.student_id, row]));
+  const fineAdjustmentsByStudent = new Map<string, { days: number; amount: number }>();
+  for (const fine of fineRows) {
+    const value = Number(fine.adjustment_value || 0);
+    const adjustment = fine.adjustment_type === 'days' ? 'days' : 'amount';
+    const signed = signedValue(value, fine.direction);
+    for (const { student_id: studentId } of fine.mess_fine_students || []) {
+      const totals = fineAdjustmentsByStudent.get(studentId) || { days: 0, amount: 0 };
+      totals[adjustment] += signed;
+      fineAdjustmentsByStudent.set(studentId, totals);
+    }
+  }
   return {
     month,
-    students: students.map(student => ({
-      ...student,
-      days: billableDayCount(mealsByStudent.get(student.id) || new Map(), month),
-      dailyStatuses: Array.from({ length: daysInMonth }, (_, index) => {
-        const date = `${month}-${String(index + 1).padStart(2, '0')}`;
-        const mealCode = mealsByStudent.get(student.id)?.get(date);
-        return mealCode == null ? '' : mealCode === '----' ? 'X' : '·';
-      }),
-      finedDays: Number(chargesByStudent.get(student.id)?.fine_days || 0),
-      fineTotal: Number(chargesByStudent.get(student.id)?.fine_total || 0),
-      extrasTotal: Number(chargesByStudent.get(student.id)?.extras_total || 0),
-    })),
+    students: students.map(student => {
+      const attendanceDays = billableDayCount(mealsByStudent.get(student.id) || new Map(), month);
+      const finedDays = Number(chargesByStudent.get(student.id)?.fine_days || 0) + (fineAdjustmentsByStudent.get(student.id)?.days || 0);
+      return {
+        ...student,
+        attendanceDays,
+        dailyStatuses: Array.from({ length: daysInMonth }, (_, index) => {
+          const date = `${month}-${String(index + 1).padStart(2, '0')}`;
+          const mealCode = mealsByStudent.get(student.id)?.get(date);
+          return mealCode == null ? '' : mealCode === '----' ? 'X' : '·';
+        }),
+        finedDays,
+        fineTotal: Number(chargesByStudent.get(student.id)?.fine_total || 0) + (fineAdjustmentsByStudent.get(student.id)?.amount || 0),
+        days: Math.max(0, attendanceDays + finedDays),
+        extrasTotal: Number(chargesByStudent.get(student.id)?.extras_total || 0),
+      };
+    }),
   };
 }
 
@@ -193,6 +379,7 @@ async function loadDashboard(scope: { hostels: any[]; hostelIds: string[]; user:
   const nextMonth = new Date(`${monthStart}T00:00:00Z`);
   nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
   const totalDaysThisMonth = new Date(nextMonth.getTime() - 86400000).getUTCDate();
+  const finedDaysThisMonth = await loadFineDaysThisMonth(scope, monthStart);
   const mealRows = await fetchAllRows((from, to) => adminDb.from('meal_days')
     .select('meal_date,meal_code,student_id,students!inner(hostel_id)')
     .in('students.hostel_id', scope.hostelIds).gte('meal_date', lastWeekStart).lte('meal_date', chartEnd)
@@ -223,10 +410,75 @@ async function loadDashboard(scope: { hostels: any[]; hostelIds: string[]; user:
       cutThisWeek: mealRows.filter(row => row.meal_date >= lastWeekStart && row.meal_date <= today && String(row.meal_code || '').trim() === '----').length,
       extrasAmountThisMonth: null,
       totalDaysThisMonth,
-      finedDaysThisMonth: null,
+      finedDaysThisMonth,
     },
     week,
   };
+}
+
+async function handleFineAction(action: string, body: Record<string, any>, scope: { hostels: any[]; hostelIds: string[]; user: any }) {
+  if (action === 'fine-list') {
+    return loadFineManagement(scope, String(body.hostelId || ''), String(body.month || ''));
+  }
+
+  if (action === 'fine-create') {
+    const hostelId = String(body.hostelId || '');
+    const hostel = scope.hostels.find(item => item.id === hostelId);
+    if (!hostel) throw fail('That hostel is outside your access range.', 403);
+    const month = String(body.month || '');
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw fail('Choose a valid calendar month.');
+    const fields = validateFineFields(body);
+    const studentIds = await validateFineStudentIds(body.studentIds, hostelId);
+    const { data: fine, error } = await adminDb.from('mess_fines').insert({
+      tenant_id: hostel.tenant_id,
+      hostel_id: hostelId,
+      bill_month: `${month}-01`,
+      ...fields,
+      status: 'unpublished',
+      created_by: scope.user.id,
+    }).select('*').single();
+    if (error) throw error;
+    try {
+      await saveFineAssignments(fine.id, studentIds);
+    } catch (assignmentError) {
+      await adminDb.from('mess_fines').delete().eq('id', fine.id);
+      throw assignmentError;
+    }
+    return { fine: { ...fine, studentCount: studentIds.length, studentIds, students: [] } };
+  }
+
+  if (action === 'fine-update') {
+    const fine = await getScopedFine(String(body.fineId || ''), scope);
+    const fields = validateFineFields(body);
+    const studentIds = await validateFineStudentIds(body.studentIds, fine.hostel_id);
+    const { error } = await adminDb.from('mess_fines').update({ ...fields, updated_at: new Date().toISOString() }).eq('id', fine.id);
+    if (error) throw error;
+    await saveFineAssignments(fine.id, studentIds);
+    return { fineId: fine.id, studentCount: studentIds.length };
+  }
+
+  if (action === 'fine-status') {
+    const fine = await getScopedFine(String(body.fineId || ''), scope);
+    const status = String(body.status || '');
+    if (!['published', 'unpublished'].includes(status)) throw fail('Choose a valid fine status.');
+    if (status === 'published') {
+      const { count, error: countError } = await adminDb.from('mess_fine_students').select('student_id', { count: 'exact', head: true }).eq('fine_id', fine.id);
+      if (countError) throw countError;
+      if (!count) throw fail('Add at least one student before publishing this fine.');
+    }
+    const { error } = await adminDb.from('mess_fines').update({ status, updated_at: new Date().toISOString() }).eq('id', fine.id);
+    if (error) throw error;
+    return { fineId: fine.id, status };
+  }
+
+  if (action === 'fine-delete') {
+    const fine = await getScopedFine(String(body.fineId || ''), scope);
+    const { error } = await adminDb.from('mess_fines').delete().eq('id', fine.id);
+    if (error) throw error;
+    return { fineId: fine.id };
+  }
+
+  return null;
 }
 
 async function handle(request: Request) {
@@ -247,6 +499,11 @@ async function handle(request: Request) {
 
   if (action === 'days-download') {
     return reply(await loadDaysDownload(scope, String(body.month || '')));
+  }
+
+  if (action.startsWith('fine-')) {
+    const result = await handleFineAction(action, body, scope);
+    if (result) return reply(result);
   }
 
   if (action === 'mess-count') {

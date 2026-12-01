@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from './supabase';
 import { invokeMessAdmin } from './messAdminApi';
 import DaysDownloadPage from './DaysDownloadPage';
+import FineManagementPage from './FineManagementPage';
 import './MessAdminPage.css';
 
 const allHostels = 'all';
@@ -10,7 +11,7 @@ const dashboardActions = [
   { id: 'mess-count', label: 'Mess Count', description: 'Meal totals and preferences', icon: '▦' },
   { id: 'students-list', label: 'Students List', description: 'Daily roster and mess status', icon: '☷' },
   { id: 'extras', label: 'Extras Management', description: 'Extras records and amounts', icon: '✦', disabled: true },
-  { id: 'fines', label: 'Fine Management', description: 'Fined days and records', icon: '₹', disabled: true },
+  { id: 'fines', label: 'Fine Management', description: 'Create and manage student adjustments', icon: '₹' },
   { id: 'student-profile', label: 'Student Profile', description: 'Search and view student details', icon: '♙' },
   { id: 'days-download', label: 'Days Download', description: 'Review and download monthly student days', icon: '⇩' },
 ];
@@ -67,6 +68,50 @@ function getBillableDays(meals, month) {
   }, 0);
 }
 
+function formatCurrency(amount) {
+  return `₹ ${Number(amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function formatSignedCurrency(amount) {
+  const value = Number(amount || 0);
+  const sign = value < 0 ? '−' : value > 0 ? '+' : '';
+  return `${sign}${sign ? ' ' : ''}${formatCurrency(Math.abs(value))}`;
+}
+
+function formatSignedDays(days) {
+  const value = Number(days || 0);
+  const sign = value < 0 ? '−' : value > 0 ? '+' : '';
+  const absolute = Math.abs(value);
+  return `${sign}${sign ? ' ' : ''}${absolute} day${absolute === 1 ? '' : 's'}`;
+}
+
+function getStudentBillBreakdown(monthData, month) {
+  const bill = monthData?.bill;
+  if (!bill || bill.status !== 'published') return null;
+  const charges = monthData.charges || {};
+  const fineAdjustments = monthData.fineAdjustments || [];
+  const fineDaysFromEntries = fineAdjustments.reduce((sum, fine) => sum + (fine.adjustmentType === 'days'
+    ? Number(fine.adjustmentValue || 0) * (fine.direction === 'reduce' ? -1 : 1) : 0), 0);
+  const fineAmountFromEntries = fineAdjustments.reduce((sum, fine) => sum + (fine.adjustmentType === 'amount'
+    ? Number(fine.adjustmentValue || 0) * (fine.direction === 'reduce' ? -1 : 1) : 0), 0);
+  const billableDays = getBillableDays(monthData.meals, month);
+  const fineDays = Number(charges.fine_days || 0) + fineDaysFromEntries;
+  const adjustedBillableDays = Math.max(0, billableDays + fineDays);
+  const adjustedDayDelta = adjustedBillableDays - billableDays;
+  const dailyRate = Number(bill.published_daily_rate || 0);
+  const fixedItems = Array.isArray(bill.published_fixed_items) ? bill.published_fixed_items : [];
+  const fixedTotal = fixedItems.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+  const messFee = dailyRate * billableDays;
+  const fineDaysAmount = dailyRate * adjustedDayDelta;
+  const fineAmount = Number(charges.fine_total || 0) + fineAmountFromEntries;
+  const extrasTotal = Number(charges.extras_total || 0);
+  return {
+    billableDays, adjustedBillableDays, dailyRate, fixedItems, messFee, adjustedDayDelta,
+    fineDaysAmount, fineAmount, extrasTotal,
+    total: fixedTotal + messFee + fineDaysAmount + fineAmount + extrasTotal,
+  };
+}
+
 function formatDate(dateKey) {
   return new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(`${dateKey}T12:00:00Z`));
 }
@@ -75,6 +120,7 @@ function pageFromPath(pathname) {
   const path = pathname.replace(/\/+$/, '');
   if (path.endsWith('/students')) return 'students';
   if (path.endsWith('/days-download')) return 'days-download';
+  if (path.endsWith('/fines')) return 'fines';
   return 'home';
 }
 
@@ -207,6 +253,7 @@ export default function MessAdminPage() {
         && (departmentFilter === allHostels || student.department === departmentFilter);
     });
   }, [departmentFilter, hostelFilter, search, students, yearFilter]);
+  const studentBillBreakdown = getStudentBillBreakdown(monthData, detailMonth);
 
   async function signIn(event) {
     event.preventDefault();
@@ -253,7 +300,8 @@ export default function MessAdminPage() {
 
   function navigate(nextPage) {
     const path = nextPage === 'students' ? '/mess-admin/students'
-      : nextPage === 'days-download' ? '/mess-admin/days-download' : '/mess-admin';
+      : nextPage === 'days-download' ? '/mess-admin/days-download'
+        : nextPage === 'fines' ? '/mess-admin/fines' : '/mess-admin';
     if (window.location.pathname !== path) window.history.pushState({}, '', path);
     setPage(nextPage);
     setMobileMenuOpen(false);
@@ -269,6 +317,10 @@ export default function MessAdminPage() {
     }
     if (action.id === 'days-download') {
       navigate('days-download');
+      return;
+    }
+    if (action.id === 'fines') {
+      navigate('fines');
       return;
     }
     setMobileMenuOpen(false);
@@ -325,7 +377,7 @@ export default function MessAdminPage() {
         <div className="ma-sidebar-brand-row"><a className="ma-sidebar-brand" href="/mess-admin"><span className="ma-brand-icon">DM</span><span><b>DigiMessBook</b><small>Mess admin</small></span></a><button type="button" className="ma-sidebar-close" aria-label="Close menu" onClick={() => setMobileMenuOpen(false)}>×</button></div>
         <nav className="ma-sidebar-nav" aria-label="Mess admin navigation">
           <button className={`ma-nav-item ${page === 'home' ? 'is-active' : ''}`} onClick={() => navigate('home')}><span className="ma-nav-icon">⌂</span><span>Home</span></button>
-          {dashboardActions.map(action => <button key={action.id} type="button" className={`ma-nav-item ${(page === 'students' && action.id === 'student-profile') || (page === 'days-download' && action.id === 'days-download') ? 'is-active' : ''}`} disabled={action.disabled} onClick={() => activateAction(action)} title={action.disabled ? `${action.label} will be available later` : undefined}><span className="ma-nav-icon">{action.icon}</span><span>{action.label}</span>{action.disabled && <small>Soon</small>}</button>)}
+          {dashboardActions.map(action => <button key={action.id} type="button" className={`ma-nav-item ${(page === 'students' && action.id === 'student-profile') || (page === 'days-download' && action.id === 'days-download') || (page === 'fines' && action.id === 'fines') ? 'is-active' : ''}`} disabled={action.disabled} onClick={() => activateAction(action)} title={action.disabled ? `${action.label} will be available later` : undefined}><span className="ma-nav-icon">{action.icon}</span><span>{action.label}</span>{action.disabled && <small>Soon</small>}</button>)}
         </nav>
         <div className="ma-sidebar-scope"><span>HOSTEL ACCESS</span><b>{hostels.map(hostel => hostel.name).join(' · ')}</b></div>
       </aside>
@@ -333,7 +385,7 @@ export default function MessAdminPage() {
       {mobileMenuOpen && <button type="button" className="ma-menu-backdrop" aria-label="Close navigation menu" onClick={() => setMobileMenuOpen(false)} />}
       <div className="ma-main">
         <header className="ma-topbar">
-          <div className="ma-topbar-heading"><button type="button" className="ma-mobile-menu-toggle" aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'} aria-expanded={mobileMenuOpen} onClick={() => setMobileMenuOpen(open => !open)}><span aria-hidden="true">☰</span></button><div className="ma-top-context"><span>MESS OPERATIONS</span><b>{page === 'home' ? 'Dashboard' : page === 'students' ? 'Student Profile' : 'Days Download'}</b></div></div>
+          <div className="ma-topbar-heading"><button type="button" className="ma-mobile-menu-toggle" aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'} aria-expanded={mobileMenuOpen} onClick={() => setMobileMenuOpen(open => !open)}><span aria-hidden="true">☰</span></button><div className="ma-top-context"><span>MESS OPERATIONS</span><b>{page === 'home' ? 'Dashboard' : page === 'students' ? 'Student Profile' : page === 'fines' ? 'Fine Management' : 'Days Download'}</b></div></div>
           <div className="ma-account"><span className="ma-account-avatar">{(dashboard.adminName || 'M').slice(0, 1).toUpperCase()}</span><span><b>{dashboard.adminName || 'Mess admin'}</b><small>{hostels.map(hostel => hostel.name).join(', ')}</small></span><button type="button" onClick={signOut}>Sign out</button></div>
         </header>
         <div className="ma-content">
@@ -387,7 +439,7 @@ export default function MessAdminPage() {
                   </div>
                 </article>
               </section>
-              <footer className="ma-footer"><span>© 2026 DigiMessBook</span><span>Student details are read-only. Extras and fine records are not set up yet.</span></footer>
+              <footer className="ma-footer"><span>© 2026 DigiMessBook</span><span>Fine Management applies published day and amount adjustments to selected students.</span></footer>
             </>
           ) : page === 'students' ? (
             <>
@@ -418,6 +470,8 @@ export default function MessAdminPage() {
               </section>
               <footer className="ma-footer"><span>© 2026 DigiMessBook</span><span>Student profile, calendar, and bill details are read-only.</span></footer>
             </>
+          ) : page === 'fines' ? (
+            <FineManagementPage hostels={hostels} students={students} onHome={() => navigate('home')} callMessAdmin={callMessAdmin} />
           ) : (
             <DaysDownloadPage hostels={hostels} onHome={() => navigate('home')} callMessAdmin={callMessAdmin} />
           )}
@@ -460,11 +514,25 @@ export default function MessAdminPage() {
                     </div>
                     <div className="ma-calendar-legend"><span><i className="is-meal" /> Meal selection</span><span><i className="is-cut" /> Mess cut</span><span><i className="is-closed" /> Mess closed</span></div>
                   </>
+                ) : monthData && studentBillBreakdown ? (
+                  <>
+                    <div className="ma-bill-status"><span className="ma-bill-icon">₹</span><div><span>Total bill for {monthTitle(detailMonth)}</span><b>{formatCurrency(studentBillBreakdown.total)}</b></div></div>
+                    <div className="ma-month-summary"><div><span>Billable days</span><b>{studentBillBreakdown.billableDays}</b></div><div><span>Bill status</span><b className="ma-status-published">Published</b></div></div>
+                    <div className="ma-bill-breakdown">
+                      <div className="ma-bill-breakdown-heading"><span>Item</span><span>Amount</span></div>
+                      {studentBillBreakdown.fixedItems.map((item, index) => <div className="ma-bill-line" key={item.key || `${item.label}-${index}`}><span>{item.label}</span><b>{formatCurrency(item.amount)}</b></div>)}
+                      <div className="ma-bill-line"><span>Mess Fee <small>({formatCurrency(studentBillBreakdown.dailyRate)} × {studentBillBreakdown.billableDays} days)</small></span><b>{formatCurrency(studentBillBreakdown.messFee)}</b></div>
+                      <div className="ma-bill-line"><span>Fine/adjustment days <small>({formatCurrency(studentBillBreakdown.dailyRate)} × {formatSignedDays(studentBillBreakdown.adjustedDayDelta)})</small></span><b>{formatSignedCurrency(studentBillBreakdown.fineDaysAmount)}</b></div>
+                      <div className="ma-bill-line"><span>Fine amount</span><b>{formatSignedCurrency(studentBillBreakdown.fineAmount)}</b></div>
+                      <div className="ma-bill-line"><span>Extras total</span><b>{formatCurrency(studentBillBreakdown.extrasTotal)}</b></div>
+                      <div className="ma-bill-line is-grand-total"><span>Total amount</span><b>{formatCurrency(studentBillBreakdown.total)}</b></div>
+                    </div>
+                  </>
                 ) : monthData ? (
                   <>
                     <div className="ma-bill-status"><span className="ma-bill-icon">₹</span><div><span>Total bill for {monthTitle(detailMonth)}</span><b>N/A</b></div></div>
-                    <div className="ma-month-summary"><div><span>Billable days</span><b>{getBillableDays(monthData.meals, detailMonth)}</b></div><div><span>Bill status</span><b className="ma-status-pending">Not generated</b></div></div>
-                    <p className="ma-bill-note">Bill not generated yet. The bill amount will appear here when it is uploaded.</p>
+                    <div className="ma-month-summary"><div><span>Billable days</span><b>{getBillableDays(monthData.meals, detailMonth)}</b></div><div><span>Bill status</span><b className="ma-status-pending">{monthData.bill?.status === 'unpublished' ? 'Unpublished' : 'Not generated'}</b></div></div>
+                    <p className="ma-bill-note">{monthData.bill ? 'This bill has not been published to students yet.' : 'Bill not generated yet.'}</p>
                   </>
                 ) : null}
                 <p className="ma-readonly-note">Student data is shown read-only.</p>

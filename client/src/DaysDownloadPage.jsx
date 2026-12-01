@@ -7,9 +7,9 @@ const filterChoices = [
 ];
 const sortOptions = [
   ['account_number', 'Account no.'], ['room', 'Room no.'], ['hostel', 'Hostel'],
-  ['days', 'No. of days'], ['extras', 'Extras'], ['fine', 'Fine'],
+  ['days', 'Billable days'], ['extras', 'Extras'], ['fine', 'Days adjustment'],
 ];
-const tableHeaders = ['Account number', 'Room no.', 'Name', 'Hostel', 'Year', 'Department', 'No. of days', 'Fined days', 'Fine amount', 'Extras total'];
+const tableHeaders = ['Account number', 'Room no.', 'Name', 'Hostel', 'Year', 'Department', 'Attendance days', 'Days adjustment', 'Billable days', 'Fine amount adj.', 'Extras total'];
 const collator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
 function currentMonthKey() {
@@ -52,11 +52,20 @@ function rowValue(student, key) {
   return student[key] ?? '';
 }
 
+function signedDisplay(value, currency = false) {
+  const number = Number(value || 0);
+  const sign = number > 0 ? '+' : number < 0 ? '−' : '';
+  const amount = Math.abs(number).toLocaleString('en-IN', currency
+    ? { minimumFractionDigits: 2, maximumFractionDigits: 2 }
+    : { maximumFractionDigits: 2 });
+  return `${sign}${sign ? ' ' : ''}${currency ? '₹ ' : ''}${amount}`;
+}
+
 function exportRow(student) {
   return [
     student.account_number || '—', student.room || '—', student.full_name || '—',
     student.hostels?.name || '—', student.academic_year || '—', student.department || '—',
-    Number(student.days || 0), student.finedDays ?? 'NA', student.fineTotal ?? 'NA', student.extrasTotal ?? 'NA',
+    Number(student.attendanceDays || 0), Number(student.finedDays || 0), Number(student.days || 0), Number(student.fineTotal || 0), Number(student.extrasTotal || 0),
   ];
 }
 
@@ -131,6 +140,17 @@ export default function DaysDownloadPage({ hostels, onHome, callMessAdmin }) {
     }
     return compareValues(first.account_number, second.account_number);
   }), [filteredRows, sortKeys]);
+  const totals = useMemo(() => sortedRows.reduce((sum, student) => ({
+    attendanceDays: sum.attendanceDays + Number(student.attendanceDays || 0),
+    fineDays: sum.fineDays + Number(student.finedDays || 0),
+    billableDays: sum.billableDays + Number(student.days || 0),
+    fineAmount: sum.fineAmount + Number(student.fineTotal || 0),
+    extras: sum.extras + Number(student.extrasTotal || 0),
+  }), { attendanceDays: 0, fineDays: 0, billableDays: 0, fineAmount: 0, extras: 0 }), [sortedRows]);
+  const totalExportRow = [
+    'TOTAL', '', '', '', '', '', totals.attendanceDays, totals.fineDays,
+    totals.billableDays, totals.fineAmount, totals.extras,
+  ];
 
   function resetFiltersAndSort() {
     setHostelFilter(hostels.length === 1 ? hostels[0].id : allHostels);
@@ -160,7 +180,7 @@ export default function DaysDownloadPage({ hostels, onHome, callMessAdmin }) {
     const timestamp = downloadDateStamp(new Date());
     const safeHostel = fileHostelName(hostelLabel);
     const filename = `Days-${month.slice(0, 4)}_${monthTitle(month).split(' ')[0]}-${safeHostel} - Download date ${timestamp}.${kind === 'excel' ? 'xlsx' : 'pdf'}`;
-    const rows = sortedRows.map(exportRow);
+    const rows = [...sortedRows.map(exportRow), totalExportRow];
     if (kind === 'excel') {
       downloadDaysExcel({ filename, headers: tableHeaders, rows });
       return;
@@ -180,10 +200,10 @@ export default function DaysDownloadPage({ hostels, onHome, callMessAdmin }) {
     const safeHostel = fileHostelName(hostelLabel);
     const filename = `MessBook - ${month.slice(0, 4)}_${monthTitle(month).split(' ')[0]} - ${safeHostel} - Downloaded ${timestamp}.xlsx`;
     const headers = [...tableHeaders, '', ...messBookDayHeaders(month)];
-    const rows = sortedRows.map(student => [
+    const rows = [...sortedRows.map(student => [
       ...exportRow(student), '',
       ...Array.from({ length: headers.length - tableHeaders.length - 1 }, (_, index) => student.dailyStatuses?.[index] || ''),
-    ]);
+    ]), [...totalExportRow, '', ...messBookDayHeaders(month).map(() => '')]];
     downloadDaysExcel({ filename, headers, rows });
   }
 
@@ -191,7 +211,7 @@ export default function DaysDownloadPage({ hostels, onHome, callMessAdmin }) {
     <>
       <div className="ma-subpage-heading ma-days-back-heading">
         <button className="ma-back-home" onClick={onHome}>← Home</button>
-        <div><span className="ma-eyebrow">MONTHLY RECORDS</span><h1>Days Download</h1><p>Review billable days and download a filtered student list.</p></div>
+        <div><span className="ma-eyebrow">MONTHLY RECORDS</span><h1>Days Download</h1><p>Review attendance, fine adjustments, final billable days, and monthly totals.</p></div>
         <span className="ma-count-pill">{sortedRows.length} students</span>
       </div>
 
@@ -227,7 +247,7 @@ export default function DaysDownloadPage({ hostels, onHome, callMessAdmin }) {
             <label><span>Hostel</span><select aria-label="Filter by hostel" value={hostelFilter} onChange={event => setHostelFilter(event.target.value)}>{hostels.length > 1 && <option value={allHostels}>All accessible hostels</option>}{hostels.map(hostel => <option key={hostel.id} value={hostel.id}>{hostel.name}</option>)}</select></label>
             <label><span>Department</span><select aria-label="Filter by department" value={departmentFilter} onChange={event => setDepartmentFilter(event.target.value)}><option value={allHostels}>All departments</option>{departments.map(department => <option key={department} value={department}>{department}</option>)}</select></label>
             <label><span>Year</span><select aria-label="Filter by year" value={yearFilter} onChange={event => setYearFilter(event.target.value)}><option value={allHostels}>All years</option>{years.map(year => <option key={year} value={year}>{year}</option>)}</select></label>
-            <label><span>Fined days</span><select aria-label="Filter by fined days" value={fineFilter} onChange={event => setFineFilter(event.target.value)}>{filterChoices.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+            <label><span>Days adjustment</span><select aria-label="Filter by days adjustment" value={fineFilter} onChange={event => setFineFilter(event.target.value)}>{filterChoices.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
             <label><span>Extras</span><select aria-label="Filter by extras" value={extrasFilter} onChange={event => setExtrasFilter(event.target.value)}>{filterChoices.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
           </div>
         </article>
@@ -235,12 +255,13 @@ export default function DaysDownloadPage({ hostels, onHome, callMessAdmin }) {
 
       <section className="ma-days-list-card" aria-label="Days download students">
         <div className="ma-days-list-heading"><div><span className="ma-eyebrow">STUDENT LIST</span><h2>{hostelLabel} · {monthTitle(month)}</h2></div><span>{sortedRows.length} of {sourceRows.length} students</span></div>
-        <div className="ma-days-ledger-note"><i>i</i><span>Fined days, fine amounts, and extras totals are loaded from each student’s monthly profile charges.</span></div>
+        <div className="ma-days-ledger-note"><i>i</i><span>Billable days include published day adjustments. Fine amount adjustments include published fines; totals below follow the selected filters.</span></div>
         <div className="ma-days-table-wrap">
           <table className="ma-days-table"><thead><tr>{tableHeaders.map(header => <th key={header}>{header}</th>)}</tr></thead>
             <tbody>{sortedRows.map(student => <tr key={student.id}>
-              <td className="ma-mono">{student.account_number || '—'}</td><td>{student.room || '—'}</td><td className="ma-days-student-name">{student.full_name || '—'}</td><td>{student.hostels?.name || '—'}</td><td>{student.academic_year || '—'}</td><td>{student.department || '—'}</td><td><b>{student.days ?? 0}</b></td><td>{student.finedDays ?? 0}</td><td>{student.fineTotal ?? 0}</td><td>{student.extrasTotal ?? 0}</td>
+              <td className="ma-mono">{student.account_number || '—'}</td><td>{student.room || '—'}</td><td className="ma-days-student-name">{student.full_name || '—'}</td><td>{student.hostels?.name || '—'}</td><td>{student.academic_year || '—'}</td><td>{student.department || '—'}</td><td>{student.attendanceDays ?? 0}</td><td>{signedDisplay(student.finedDays)}</td><td><b>{student.days ?? 0}</b></td><td>{signedDisplay(student.fineTotal, true)}</td><td>{student.extrasTotal ?? 0}</td>
             </tr>)}</tbody>
+            <tfoot><tr><th colSpan="6">Filtered total · {sortedRows.length} students</th><td>{totals.attendanceDays}</td><td>{signedDisplay(totals.fineDays)}</td><td>{totals.billableDays}</td><td>{signedDisplay(totals.fineAmount, true)}</td><td>{totals.extras.toFixed(2)}</td></tr></tfoot>
           </table>
           {loading && <div className="ma-empty"><span className="ma-spinner" />Loading student days for {monthTitle(month)}…</div>}
           {!loading && !error && sortedRows.length === 0 && <div className="ma-empty">{sourceRows.length ? 'No students match these filters.' : 'No students are assigned to your hostels yet.'}</div>}

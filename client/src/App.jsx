@@ -50,10 +50,39 @@ function monthLabel(monthKey) {
 function formatCurrency(amount) {
   return `₹ ${Number(amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
+function formatSignedCurrency(amount) {
+  const value = Number(amount || 0);
+  const sign = value < 0 ? '−' : value > 0 ? '+' : '';
+  return `${sign}${sign ? ' ' : ''}${formatCurrency(Math.abs(value))}`;
+}
+function formatSignedDays(days) {
+  const value = Number(days || 0);
+  const sign = value < 0 ? '−' : value > 0 ? '+' : '';
+  const absolute = Math.abs(value);
+  return `${sign}${sign ? ' ' : ''}${absolute} day${absolute === 1 ? '' : 's'}`;
+}
+function formatSignedFineAdjustment(type, value, direction = 'add') {
+  const amount = Number(value || 0);
+  const sign = direction === 'reduce' ? '−' : '+';
+  if (type === 'days') return `${sign} ${amount} day${amount === 1 ? '' : 's'}`;
+  return `${sign} ${formatCurrency(amount)}`;
+}
+function formatSignedFineTotal(type, value) {
+  const amount = Number(value || 0);
+  const sign = amount < 0 ? '−' : amount > 0 ? '+' : '';
+  const absolute = Math.abs(amount);
+  return type === 'days' ? `${sign}${sign ? ' ' : ''}${absolute} day${absolute === 1 ? '' : 's'}`
+    : `${sign}${sign ? ' ' : ''}${formatCurrency(absolute)}`;
+}
 function isUnavailableBillingTableError(error) {
   const message = String(error?.message || error || '').toLowerCase();
   return error?.code === 'PGRST205'
     || (message.includes('schema cache') && (message.includes('monthly_bills') || message.includes('student_monthly_charges')));
+}
+function isUnavailableFineTableError(error) {
+  const message = String(error?.message || error || '').toLowerCase();
+  return error?.code === 'PGRST205' || error?.code === '42P01'
+    || (message.includes('schema cache') && (message.includes('mess_fines') || message.includes('mess_fine_students')));
 }
 function mealCodeFor(days, date) {
   const dateKey = keyOf(date);
@@ -119,7 +148,7 @@ async function fetchStudentMonthData(studentId, tenantId, hostelId, monthKey) {
   const { start, end } = monthBounds(monthKey);
   const mealStart = shiftDateKey(start, -1);
   const mealEnd = shiftDateKey(end, 1);
-  const [mealResult, closedDaysResult, billResult, chargesResult] = await Promise.all([
+  const [mealResult, closedDaysResult, billResult, chargesResult, fineResult] = await Promise.all([
     supabase.from('meal_days').select('meal_date,meal_code').eq('student_id', studentId)
       .gte('meal_date', mealStart).lte('meal_date', mealEnd).order('meal_date'),
     supabase.from('mess_calendar').select('calendar_date,status').eq('tenant_id', tenantId)
@@ -128,16 +157,28 @@ async function fetchStudentMonthData(studentId, tenantId, hostelId, monthKey) {
       .eq('hostel_id', hostelId).eq('bill_month', start).eq('status', 'published').maybeSingle(),
     supabase.from('student_monthly_charges').select('extras_total,fine_days,fine_total')
       .eq('student_id', studentId).eq('bill_month', start).maybeSingle(),
+    supabase.from('mess_fine_students')
+      .select('mess_fines!inner(id,fine_name,adjustment_type,adjustment_value,direction,bill_month,status,created_at)')
+      .eq('student_id', studentId).eq('mess_fines.bill_month', start).eq('mess_fines.status', 'published'),
   ]);
   if (mealResult.error) throw mealResult.error;
   if (closedDaysResult.error) throw closedDaysResult.error;
   if (billResult.error && !isUnavailableBillingTableError(billResult.error)) throw billResult.error;
   if (chargesResult.error && !isUnavailableBillingTableError(chargesResult.error)) throw chargesResult.error;
+  if (fineResult.error && !isUnavailableFineTableError(fineResult.error)) throw fineResult.error;
   return {
     days: Object.fromEntries((mealResult.data || []).map(row => [row.meal_date, row.meal_code.trim()])),
     closedDays: Object.fromEntries((closedDaysResult.data || []).map(day => [day.calendar_date, day.status])),
     bill: billResult.error ? null : (billResult.data || null),
     charges: chargesResult.error ? { extras_total: 0, fine_days: 0, fine_total: 0 } : (chargesResult.data || { extras_total: 0, fine_days: 0, fine_total: 0 }),
+    fineAdjustments: fineResult.error ? [] : (fineResult.data || []).map(row => row.mess_fines).filter(Boolean).map(fine => ({
+      id: fine.id,
+      fineName: fine.fine_name,
+      adjustmentType: fine.adjustment_type,
+      adjustmentValue: Number(fine.adjustment_value || 0),
+      direction: fine.direction,
+      createdAt: fine.created_at,
+    })),
   };
 }
 
@@ -263,16 +304,51 @@ export default function App() {
   const visibleDays = loadedMonth === selectedMonth ? (student?.days || {}) : {};
   const isDateLocked = date => locked(date, messRules, closedDays);
   const total = useMemo(() => student && loadedMonth === selectedMonth ? billable(student.days, dates) : null, [student, loadedMonth, selectedMonth, dates]);
+  const attendanceSummary = useMemo(() => {
+    const dataReady = !!student && loadedMonth === selectedMonth;
+    const days = dataReady ? (student.days || {}) : {};
+    let present = 0;
+    let singleCut = 0;
+    let continuousCut = 0;
+    let missing = 0;
+    for (const date of dates) {
+      const code = mealCodeFor(days, date);
+      if (code === null) {
+        missing++;
+      } else if (code !== '----') {
+        present++;
+      } else {
+        const previousCut = mealCodeFor(days, shiftDate(date, -1)) === '----';
+        const nextCut = mealCodeFor(days, shiftDate(date, 1)) === '----';
+        if (previousCut || nextCut) continuousCut++;
+        else singleCut++;
+      }
+    }
+    return {
+      dataReady,
+      totalDays: dates.length,
+      present,
+      singleCut,
+      continuousCut,
+      missing,
+    };
+  }, [student, loadedMonth, selectedMonth, dates]);
   const selectedBill = loadedMonth === selectedMonth ? student?.bill : null;
   const selectedCharges = loadedMonth === selectedMonth ? (student?.charges || {}) : {};
   const fixedBillItems = selectedBill?.published_fixed_items || [];
   const fixedBillTotal = fixedBillItems.reduce((sum, item) => sum + Number(item.amount || 0), 0);
   const dailyRate = Number(selectedBill?.published_daily_rate || 0);
-  const messFee = dailyRate * Number(total || 0);
+  const fineAdjustments = loadedMonth === selectedMonth ? (student?.fineAdjustments || []) : [];
+  const fineAdjustmentDays = fineAdjustments.reduce((sum, fine) => sum + (fine.adjustmentType === 'days' ? Number(fine.adjustmentValue || 0) * (fine.direction === 'reduce' ? -1 : 1) : 0), 0);
+  const fineAdjustmentAmount = fineAdjustments.reduce((sum, fine) => sum + (fine.adjustmentType === 'amount' ? Number(fine.adjustmentValue || 0) * (fine.direction === 'reduce' ? -1 : 1) : 0), 0);
   const extrasTotal = Number(selectedCharges.extras_total || 0);
-  const fineTotal = Number(selectedCharges.fine_total || 0);
-  const fineDays = Number(selectedCharges.fine_days || 0);
-  const totalBill = selectedBill ? fixedBillTotal + messFee + extrasTotal + fineTotal : null;
+  const fineTotal = Number(selectedCharges.fine_total || 0) + fineAdjustmentAmount;
+  const fineDays = Number(selectedCharges.fine_days || 0) + fineAdjustmentDays;
+  const adjustedBillableDays = total === null ? null : Math.max(0, total + fineDays);
+  const fineBillableDayDelta = total === null || adjustedBillableDays === null ? 0 : adjustedBillableDays - total;
+  const messFee = dailyRate * Number(total || 0);
+  const fineDaysAmount = dailyRate * fineBillableDayDelta;
+  const totalBill = selectedBill ? fixedBillTotal + messFee + fineDaysAmount + extrasTotal + fineTotal : null;
   const selectedRangeDates = rangeStart && rangeEnd
     ? dates.filter(date => date >= rangeStart && date <= rangeEnd)
     : [];
@@ -382,20 +458,31 @@ export default function App() {
     let active = true;
     const refreshPublishedBill = async () => {
       const billMonth = monthBounds(selectedMonth).start;
-      const [billResult, chargesResult, monthsResult] = await Promise.all([
+      const [billResult, chargesResult, monthsResult, fineResult] = await Promise.all([
         supabase.from('monthly_bills').select('id,bill_month,published_fixed_items,published_daily_rate,status')
           .eq('hostel_id', student.hostelId).eq('bill_month', billMonth).eq('status', 'published').maybeSingle(),
         supabase.from('student_monthly_charges').select('extras_total,fine_days,fine_total')
           .eq('student_id', student.studentId).eq('bill_month', billMonth).maybeSingle(),
         supabase.from('monthly_bills').select('bill_month').eq('hostel_id', student.hostelId)
           .eq('status', 'published').order('bill_month', { ascending: false }),
+        supabase.from('mess_fine_students')
+          .select('mess_fines!inner(id,fine_name,adjustment_type,adjustment_value,direction,bill_month,status,created_at)')
+          .eq('student_id', student.studentId).eq('mess_fines.bill_month', billMonth).eq('mess_fines.status', 'published'),
       ]);
       if (!active) return;
-      if (!billResult.error && !chargesResult.error) {
+      if (!billResult.error && !chargesResult.error && (!fineResult.error || isUnavailableFineTableError(fineResult.error))) {
         setStudent(current => current ? {
           ...current,
           bill: billResult.data || null,
           charges: chargesResult.data || { extras_total: 0, fine_days: 0, fine_total: 0 },
+          fineAdjustments: fineResult.error ? [] : (fineResult.data || []).map(row => row.mess_fines).filter(Boolean).map(fine => ({
+            id: fine.id,
+            fineName: fine.fine_name,
+            adjustmentType: fine.adjustment_type,
+            adjustmentValue: Number(fine.adjustment_value || 0),
+            direction: fine.direction,
+            createdAt: fine.created_at,
+          })),
         } : current);
       }
       if (!monthsResult.error) setPublishedBillMonths([...new Set((monthsResult.data || []).map(row => String(row.bill_month).slice(0, 7)))]);
@@ -509,6 +596,7 @@ export default function App() {
         hostelId: profile.hostel_id,
         bill: monthData.bill,
         charges: monthData.charges,
+        fineAdjustments: monthData.fineAdjustments,
       });
       setLoadedMonth(loginMonth);
       setNotifications(notificationReadError ? [] : (notificationRows || []));
@@ -545,7 +633,7 @@ export default function App() {
     try {
       const monthData = await fetchStudentMonthData(student.studentId, student.tenantId, student.hostelId, monthKey);
       if (monthRequestRef.current !== requestId) return;
-      setStudent(current => current ? { ...current, days: monthData.days, bill: monthData.bill, charges: monthData.charges } : current);
+      setStudent(current => current ? { ...current, days: monthData.days, bill: monthData.bill, charges: monthData.charges, fineAdjustments: monthData.fineAdjustments } : current);
       setClosedDays(monthData.closedDays);
       setLoadedMonth(monthKey);
     } catch (monthError) {
@@ -1255,10 +1343,10 @@ export default function App() {
                 <h2 id="summary-title">Mess Summary <span>– {monthLabel(selectedMonth)} at a glance</span></h2>
               </div>
               <div className="summary-items">
-                <button type="button" className="summary-item summary-billable" onClick={goToCalendar}>
+                <button type="button" className="summary-item summary-billable" onClick={() => openSummaryModal('billable-days')}>
                   <span className="summary-item-icon"><Icon name="lunch" size={38} /></span>
                   <span className="summary-item-divider" />
-                  <span className="summary-item-copy"><b>{total ?? '—'}</b><span>Billable Days</span></span>
+                  <span className="summary-item-copy"><b>{adjustedBillableDays ?? '—'}</b><span>Billable Days</span></span>
                   <Icon name="chevron" className="summary-item-chevron" size={30} />
                 </button>
                 <button type="button" className="summary-item summary-extras" onClick={() => openSummaryModal('extra-dishes')}>
@@ -1389,13 +1477,64 @@ export default function App() {
           <section className="modal-card summary-modal" role="dialog" aria-modal="true" aria-labelledby="summary-modal-title">
             <div className="sheet-handle" />
             <header className="modal-header">
-              <span className="section-icon"><Icon name={summaryModal === 'total-bill' ? 'receipt' : summaryModal === 'multiple-days' ? 'calendar' : 'cloche'} /></span>
+              <span className="section-icon"><Icon name={summaryModal === 'total-bill' ? 'receipt' : summaryModal === 'multiple-days' || summaryModal === 'billable-days' ? 'calendar' : 'cloche'} /></span>
               <div>
                 <span className="eyebrow">{monthLabel(selectedMonth).toUpperCase()}</span>
-                <h2 id="summary-modal-title">{summaryModal === 'extra-dishes' ? 'Extra Dishes' : summaryModal === 'total-bill' ? 'Total Bill' : 'Update Multiple Days'}</h2>
+                <h2 id="summary-modal-title">{summaryModal === 'billable-days' ? 'Days Summary' : summaryModal === 'extra-dishes' ? 'Extra Dishes' : summaryModal === 'total-bill' ? 'Total Bill' : 'Update Multiple Days'}</h2>
               </div>
               <button type="button" className="icon-button modal-close" aria-label="Close summary details" disabled={summaryModal === 'multiple-days' && savingRange} onClick={closeSummaryModal}><Icon name="close" /></button>
             </header>
+
+            {summaryModal === 'billable-days' && (
+              <div className="days-summary-details">
+                <section className="days-summary-section" aria-labelledby="days-summary-split-title">
+                  <h3 id="days-summary-split-title">Days Split up</h3>
+                  <div className="days-summary-rows">
+                    <div className="days-summary-row"><span>Total days in {monthLabel(selectedMonth)}</span><b>{attendanceSummary.totalDays}</b></div>
+                    <div className="days-summary-row"><span>Mess cut days (continuous)</span><b>{attendanceSummary.dataReady ? attendanceSummary.continuousCut : '—'}</b></div>
+                    <div className="days-summary-row"><span>Single day cut (billable)</span><b>{attendanceSummary.dataReady ? attendanceSummary.singleCut : '—'}</b></div>
+                    <div className="days-summary-row"><span>Present days (billable)</span><b>{attendanceSummary.dataReady ? attendanceSummary.present : '—'}</b></div>
+                    {attendanceSummary.dataReady && attendanceSummary.missing > 0 && (
+                      <div className="days-summary-row is-muted"><span>Days without meal data</span><b>{attendanceSummary.missing}</b></div>
+                    )}
+                  </div>
+                </section>
+
+                <section className="days-summary-section" aria-labelledby="days-summary-adjustments-title">
+                  <h3 id="days-summary-adjustments-title">Fine / Days adjustment</h3>
+                  {attendanceSummary.dataReady && (fineAdjustments.length > 0 || Number(selectedCharges.fine_days || 0) !== 0 || Number(selectedCharges.fine_total || 0) !== 0) ? (
+                    <div className="days-summary-adjustments">
+                      {fineAdjustments.map(fine => (
+                        <div className={`days-summary-adjustment ${fine.direction === 'reduce' ? 'is-reduced' : ''}`} key={fine.id}>
+                          <span>{fine.fineName}</span>
+                          <b>{formatSignedFineAdjustment(fine.adjustmentType, fine.adjustmentValue, fine.direction)}</b>
+                        </div>
+                      ))}
+                      {(Number(selectedCharges.fine_days || 0) !== 0 || Number(selectedCharges.fine_total || 0) !== 0) && (
+                        <div className="days-summary-adjustment is-legacy">
+                          <span>Monthly fine balance<small>Existing monthly profile charges</small></span>
+                          <b>{[
+                            Number(selectedCharges.fine_days || 0) !== 0 ? formatSignedFineTotal('days', selectedCharges.fine_days) : '',
+                            Number(selectedCharges.fine_total || 0) !== 0 ? formatSignedFineTotal('amount', selectedCharges.fine_total) : '',
+                          ].filter(Boolean).join(' · ')}</b>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="days-summary-empty">{attendanceSummary.dataReady ? `No fine or day adjustments recorded for ${monthLabel(selectedMonth)}.` : 'Loading adjustments…'}</p>
+                  )}
+                </section>
+
+                <section className="days-summary-section" aria-labelledby="days-summary-total-title">
+                  <h3 id="days-summary-total-title">Summary</h3>
+                  <div className="days-summary-totals" aria-live="polite">
+                    <div className="days-summary-row"><span>Billable days in {monthLabel(selectedMonth)}</span><b>{attendanceSummary.dataReady ? total : '—'}</b></div>
+                    <div className="days-summary-row"><span>Fine Days adjustment</span><b>{attendanceSummary.dataReady ? formatSignedFineTotal('days', fineDays) : '—'}</b></div>
+                    <div className="days-summary-row is-grand-total"><span>Total billable days</span><b>{attendanceSummary.dataReady ? adjustedBillableDays : '—'}</b></div>
+                  </div>
+                </section>
+              </div>
+            )}
 
             {summaryModal === 'extra-dishes' && (
               <div className="summary-empty-state">
@@ -1415,8 +1554,9 @@ export default function App() {
                     <div className="summary-bill-breakdown-heading"><span>Item</span><span>Amount</span></div>
                     {fixedBillItems.map((item, index) => <div className="summary-bill-line" key={item.key || `${item.label}-${index}`}><span>{item.label}</span><b>{formatCurrency(item.amount)}</b></div>)}
                     <div className="summary-bill-line"><span>Mess Fee <small>({formatCurrency(dailyRate)} × {total ?? 0} days)</small></span><b>{formatCurrency(messFee)}</b></div>
+                    <div className="summary-bill-line"><span>Fine/adjustment days <small>({formatCurrency(dailyRate)} × {formatSignedDays(fineBillableDayDelta)})</small></span><b>{formatSignedCurrency(fineDaysAmount)}</b></div>
+                    <div className="summary-bill-line"><span>Fine amount</span><b>{formatSignedCurrency(fineTotal)}</b></div>
                     <div className="summary-bill-line"><span>Extras total</span><b>{formatCurrency(extrasTotal)}</b></div>
-                    <div className="summary-bill-line"><span>Fine <small>({fineDays} fined day{fineDays === 1 ? '' : 's'})</small></span><b>{formatCurrency(fineTotal)}</b></div>
                     <div className="summary-bill-line summary-bill-grand-total"><span>Total amount</span><b>{formatCurrency(totalBill)}</b></div>
                   </div>
                 )}

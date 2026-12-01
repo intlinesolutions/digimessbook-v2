@@ -127,6 +127,85 @@ function studentMealCodeFor(days, value) {
   return null;
 }
 
+function studentBillableDays(meals, month) {
+  const days = Object.fromEntries((meals || []).map(row => [row.meal_date, String(row.meal_code || '----').trim()]));
+  return monthDates(month).reduce((total, date) => {
+    const key = dateKey(date);
+    const code = studentMealCodeFor(days, key);
+    if (code === null) return total;
+    if (code !== '----') return total + 1;
+    const previousCut = studentMealCodeFor(days, shiftCalendarDateKey(key, -1)) === '----';
+    const nextCut = studentMealCodeFor(days, shiftCalendarDateKey(key, 1)) === '----';
+    return total + (!previousCut && !nextCut ? 1 : 0);
+  }, 0);
+}
+
+function formatSignedMoney(amount) {
+  const value = Number(amount || 0);
+  const sign = value < 0 ? '−' : value > 0 ? '+' : '';
+  return `${sign}${sign ? ' ' : ''}${money(Math.abs(value))}`;
+}
+
+function formatSignedDayCount(days) {
+  const value = Number(days || 0);
+  const sign = value < 0 ? '−' : value > 0 ? '+' : '';
+  const absolute = Math.abs(value);
+  return `${sign}${sign ? ' ' : ''}${absolute} day${absolute === 1 ? '' : 's'}`;
+}
+
+function formatFineAdjustment(fine) {
+  const sign = fine.direction === 'reduce' ? '−' : '+';
+  const value = Number(fine.adjustmentValue || 0);
+  if (fine.adjustmentType === 'days') return `${sign} ${value} day${value === 1 ? '' : 's'}`;
+  return `${sign} ${money(value)}`;
+}
+
+function getSuperAdminBillSummary(data, month) {
+  if (!data?.bill || data.bill.status !== 'published') return null;
+  const charges = data.charges || {};
+  const fineAdjustments = data.fineAdjustments || [];
+  const fineDaysFromEntries = fineAdjustments.reduce((sum, fine) => sum + (fine.adjustmentType === 'days'
+    ? Number(fine.adjustmentValue || 0) * (fine.direction === 'reduce' ? -1 : 1) : 0), 0);
+  const fineAmountFromEntries = fineAdjustments.reduce((sum, fine) => sum + (fine.adjustmentType === 'amount'
+    ? Number(fine.adjustmentValue || 0) * (fine.direction === 'reduce' ? -1 : 1) : 0), 0);
+  const billableDays = studentBillableDays(data.meals, month);
+  const fineDays = Number(charges.fine_days || 0) + fineDaysFromEntries;
+  const adjustedBillableDays = Math.max(0, billableDays + fineDays);
+  const adjustedDayDelta = adjustedBillableDays - billableDays;
+  const dailyRate = Number(data.bill.published_daily_rate || 0);
+  const fixedItems = Array.isArray(data.bill.published_fixed_items) ? data.bill.published_fixed_items : [];
+  const fixedTotal = billFixedTotal(fixedItems);
+  const messFee = dailyRate * billableDays;
+  const fineDaysAmount = dailyRate * adjustedDayDelta;
+  const fineAmount = Number(charges.fine_total || 0) + fineAmountFromEntries;
+  const extrasTotal = Number(charges.extras_total || 0);
+  return {
+    billableDays, adjustedBillableDays, dailyRate, fixedItems, messFee, adjustedDayDelta,
+    fineDaysAmount, fineAmount, extrasTotal,
+    total: fixedTotal + messFee + fineDaysAmount + fineAmount + extrasTotal,
+  };
+}
+
+function StudentFineAdjustmentList({ data }) {
+  const fineAdjustments = data?.fineAdjustments || [];
+  const charges = data?.charges || {};
+  const legacyAdjustments = [
+    Number(charges.fine_days || 0) ? formatSignedDayCount(charges.fine_days) : '',
+    Number(charges.fine_total || 0) ? formatSignedMoney(charges.fine_total) : '',
+  ].filter(Boolean);
+  const entryCount = fineAdjustments.length + (legacyAdjustments.length ? 1 : 0);
+  return (
+    <details className="sa-student-adjustments">
+      <summary><span>Fine / Days adjustment</span><small>{entryCount ? `View ${entryCount} entr${entryCount === 1 ? 'y' : 'ies'}` : 'No adjustments'}</small></summary>
+      <div className="sa-student-adjustment-list">
+        {fineAdjustments.map(fine => <div className="sa-student-adjustment-row" key={fine.id}><span>{fine.fineName}</span><b>{formatFineAdjustment(fine)}</b></div>)}
+        {legacyAdjustments.length > 0 && <div className="sa-student-adjustment-row is-legacy"><span>Monthly fine balance<small>Existing monthly profile charges</small></span><b>{legacyAdjustments.join(' · ')}</b></div>}
+        {entryCount === 0 && <p>No Fine / Days adjustments recorded for this month.</p>}
+      </div>
+    </details>
+  );
+}
+
 function actionLabel(action) {
   const labels = {
     'auth.login': 'Signed in',
@@ -324,7 +403,7 @@ export default function SuperAdminPage() {
   const [studentsDepartment, setStudentsDepartment] = useState('all');
   const [selectedStudents, setSelectedStudents] = useState([]);
   const [studentDialog, setStudentDialog] = useState(null);
-  const [studentChargesDialog, setStudentChargesDialog] = useState(null);
+  const [studentBillDialog, setStudentBillDialog] = useState(null);
   const [bulkDialog, setBulkDialog] = useState(false);
   const [bulkResult, setBulkResult] = useState(null);
   const [bulkRows, setBulkRows] = useState([]);
@@ -550,25 +629,24 @@ export default function SuperAdminPage() {
   }, [billMonth, billRefreshKey, callAdmin, page, session, tenantId]);
 
   useEffect(() => {
-    if (!studentChargesDialog || !tenantId) return;
+    if (!studentBillDialog || !tenantId) return;
     let active = true;
-    const { student, month } = studentChargesDialog;
-    setStudentChargesDialog(current => current ? { ...current, loading: true } : current);
-    callAdmin('student-charges-get', { tenantId, studentId: student.id, month }).then(result => {
+    const { student, month } = studentBillDialog;
+    setStudentBillDialog(current => current?.student.id === student.id && current.month === month
+      ? { ...current, loading: true, error: '' } : current);
+    callAdmin('student-month-bill', { tenantId, studentId: student.id, month }).then(result => {
       if (!active) return;
-      const charges = result.charges || {};
-      setStudentChargesDialog(current => current?.student.id === student.id && current.month === month ? {
-        ...current, extrasTotal: String(charges.extras_total ?? 0), fineDays: String(charges.fine_days ?? 0),
-        fineTotal: String(charges.fine_total ?? 0), loading: false,
+      setStudentBillDialog(current => current?.student.id === student.id && current.month === month ? {
+        ...current, data: result, loading: false, error: '',
       } : current);
     }).catch(error => {
       if (active) {
-        flash('error', error.message);
-        setStudentChargesDialog(current => current?.student.id === student.id && current.month === month ? { ...current, loading: false } : current);
+        setStudentBillDialog(current => current?.student.id === student.id && current.month === month
+          ? { ...current, data: null, loading: false, error: error.message } : current);
       }
     });
     return () => { active = false; };
-  }, [callAdmin, studentChargesDialog?.student?.id, studentChargesDialog?.month, tenantId]);
+  }, [callAdmin, studentBillDialog?.student?.id, studentBillDialog?.month, tenantId]);
 
   function navigate(nextPage) {
     const nextPath = paths[nextPage] || paths.overview;
@@ -812,6 +890,7 @@ export default function SuperAdminPage() {
   const historyFirstRow = historyTotal ? (historyPage - 1) * 100 + 1 : 0;
   const historyLastRow = Math.min(historyPage * 100, historyTotal);
   const selectedTenant = tenants.find(item => item.id === tenantId);
+  const studentBillSummary = getSuperAdminBillSummary(studentBillDialog?.data, studentBillDialog?.month);
   const availableBillMonths = [...new Set([billMonth, ...billMonths])].sort((first, second) => second.localeCompare(first));
   const hostelsWithoutBill = hostels.filter(hostel => !billRows.some(bill => bill.hostel_id === hostel.id));
   const billModalDirty = billModal?.kind === 'editor'
@@ -854,36 +933,11 @@ export default function SuperAdminPage() {
     setStudentCalendarError('');
   }
 
-  function openStudentCharges(student) {
-    setStudentChargesDialog({
+  function openStudentBill(student) {
+    setStudentBillDialog({
       student, month: billMonth || shiftBillMonth(monthKeyInIndia(), -1),
-      extrasTotal: '0', fineDays: '0', fineTotal: '0', loading: true, saving: false,
+      data: null, loading: true, error: '',
     });
-  }
-
-  async function saveStudentCharges(event) {
-    event.preventDefault();
-    if (!studentChargesDialog) return;
-    setStudentChargesDialog(current => current ? { ...current, saving: true } : current);
-    try {
-      const result = await callAdmin('student-charges-save', {
-        tenantId,
-        studentId: studentChargesDialog.student.id,
-        month: studentChargesDialog.month,
-        extrasTotal: studentChargesDialog.extrasTotal,
-        fineDays: studentChargesDialog.fineDays,
-        fineTotal: studentChargesDialog.fineTotal,
-      });
-      const charges = result.charges || {};
-      setStudentChargesDialog(current => current ? {
-        ...current, extrasTotal: String(charges.extras_total ?? 0), fineDays: String(charges.fine_days ?? 0),
-        fineTotal: String(charges.fine_total ?? 0), saving: false,
-      } : current);
-      flash('success', `Monthly charges updated for ${studentChargesDialog.student.full_name}.`);
-    } catch (error) {
-      flash('error', error.message);
-      setStudentChargesDialog(current => current ? { ...current, saving: false } : current);
-    }
   }
 
   function moveStudentCalendarMonth(offset) {
@@ -1312,7 +1366,7 @@ export default function SuperAdminPage() {
               </div>
               {selectedStudents.length > 0 && <div className="sa-bulk-toolbar"><span><b>{selectedStudents.length}</b> selected</span><button className="sa-button sa-button-soft" onClick={() => setConfirm({ title: 'Reset student passwords?', message: `Set each selected student's password to their admission number. Students without an admission number will use the fallback password Mess@2026!. No email will be sent.`, confirmText: 'Reset passwords', run: () => doReset(selectedStudents) })}><Icon name="lock" size={16}/> Reset passwords</button><button className="sa-text-button" onClick={() => setSelectedStudents([])}>Clear selection</button></div>}
               <div className="sa-table-wrap"><table className="sa-table"><thead><tr><th><input type="checkbox" aria-label="Select all visible students" checked={filteredStudents.length > 0 && filteredStudents.every(student => selectedStudents.includes(student.id))} onChange={toggleVisibleStudents}/></th><th>Student</th><th>Account no.</th><th>Hostel / room</th><th>Year</th><th>Department</th><th>Actions</th></tr></thead><tbody>
-                {filteredStudents.map(student => <tr key={student.id}><td><input type="checkbox" aria-label={`Select ${student.full_name}`} checked={selectedStudents.includes(student.id)} onChange={() => toggleStudent(student.id)}/></td><td><div className="sa-student-cell"><span className="sa-student-avatar">{student.full_name?.slice(0, 1).toUpperCase()}</span><span><b>{student.full_name}</b><small>{student.food_preference || 'No food preference'}</small></span></div></td><td><span className="sa-mono">{student.account_number}</span></td><td><b>{student.hostels?.name || '—'}</b><small className="sa-secondary-line">Room {student.room || '—'}</small></td><td>{student.academic_year || '—'}</td><td>{student.department || '—'}</td><td><div className="sa-row-actions"><button title="Edit student" aria-label={`Edit ${student.full_name}`} onClick={() => openNewStudent(student)}><Icon name="edit" size={17}/></button><button title="Manage monthly extras and fines" aria-label={`Manage monthly extras and fines for ${student.full_name}`} onClick={() => openStudentCharges(student)}><Icon name="receipt" size={16}/></button><button title="Open student calendar" aria-label={`Open ${student.full_name}'s meal calendar`} onClick={() => openStudentCalendar(student)}><Icon name="calendar" size={16}/></button><button title="Reset password" aria-label={`Reset ${student.full_name}'s password`} onClick={() => setConfirm({ title: 'Reset this password?', message: `Set ${student.full_name} (${student.account_number})'s password to their admission number${String(student.admission_number || '').trim() ? '' : ', or to the fallback password Mess@2026! because no admission number is on file'}. No email will be sent.`, confirmText: 'Reset password', run: () => doReset([student.id]) })}><Icon name="lock" size={16}/></button><button title="Delete student" aria-label={`Delete ${student.full_name}`} className="is-danger" onClick={() => setConfirm({ title: 'Delete this student?', message: `This removes ${student.full_name} and their login, meal entries, and notifications. The admin audit history is retained.`, confirmText: 'Delete student', danger: true, run: () => doDeleteStudent(student) })}><Icon name="trash" size={16}/></button></div></td></tr>)}
+                {filteredStudents.map(student => <tr key={student.id}><td><input type="checkbox" aria-label={`Select ${student.full_name}`} checked={selectedStudents.includes(student.id)} onChange={() => toggleStudent(student.id)}/></td><td><div className="sa-student-cell"><span className="sa-student-avatar">{student.full_name?.slice(0, 1).toUpperCase()}</span><span><b>{student.full_name}</b><small>{student.food_preference || 'No food preference'}</small></span></div></td><td><span className="sa-mono">{student.account_number}</span></td><td><b>{student.hostels?.name || '—'}</b><small className="sa-secondary-line">Room {student.room || '—'}</small></td><td>{student.academic_year || '—'}</td><td>{student.department || '—'}</td><td><div className="sa-row-actions"><button title="Edit student" aria-label={`Edit ${student.full_name}`} onClick={() => openNewStudent(student)}><Icon name="edit" size={17}/></button><button title="View monthly bill and Fine / Days adjustments" aria-label={`View monthly bill and Fine / Days adjustments for ${student.full_name}`} onClick={() => openStudentBill(student)}><Icon name="receipt" size={16}/></button><button title="Open student calendar" aria-label={`Open ${student.full_name}'s meal calendar`} onClick={() => openStudentCalendar(student)}><Icon name="calendar" size={16}/></button><button title="Reset password" aria-label={`Reset ${student.full_name}'s password`} onClick={() => setConfirm({ title: 'Reset this password?', message: `Set ${student.full_name} (${student.account_number})'s password to their admission number${String(student.admission_number || '').trim() ? '' : ', or to the fallback password Mess@2026! because no admission number is on file'}. No email will be sent.`, confirmText: 'Reset password', run: () => doReset([student.id]) })}><Icon name="lock" size={16}/></button><button title="Delete student" aria-label={`Delete ${student.full_name}`} className="is-danger" onClick={() => setConfirm({ title: 'Delete this student?', message: `This removes ${student.full_name} and their login, meal entries, and notifications. The admin audit history is retained.`, confirmText: 'Delete student', danger: true, run: () => doDeleteStudent(student) })}><Icon name="trash" size={16}/></button></div></td></tr>)}
               </tbody></table>{filteredStudents.length === 0 && <EmptyState title="No students found" body="Try a different search term or filter."/>}</div>
               <div className="sa-table-footer"><span>Showing <b>{filteredStudents.length}</b> of {students.length} students</span><button className="sa-link-button" onClick={() => navigate('history')}>View student history <Icon name="arrow" size={15}/></button></div>
             </section>
@@ -1366,7 +1420,43 @@ export default function SuperAdminPage() {
         </main>
       </div>
 
-      {studentChargesDialog && <div className="sa-modal-overlay" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !studentChargesDialog.saving) setStudentChargesDialog(null); }}><section className="sa-modal sa-student-charges-modal" role="dialog" aria-modal="true" aria-labelledby="student-charges-title"><div className="sa-modal-heading"><span className="sa-control-icon is-violet"><Icon name="receipt"/></span><div><h2 id="student-charges-title">Monthly student charges</h2><p>{studentChargesDialog.student.full_name} · {studentChargesDialog.student.account_number}</p></div><button type="button" className="sa-modal-close" disabled={studentChargesDialog.saving} onClick={() => setStudentChargesDialog(null)} aria-label="Close"><Icon name="close"/></button></div><form className="sa-modal-form" onSubmit={saveStudentCharges}><label className="sa-field"><span>Bill month</span><input type="month" value={studentChargesDialog.month} onChange={event => setStudentChargesDialog(current => current ? { ...current, month: event.target.value } : current)} required/></label>{studentChargesDialog.loading ? <div className="sa-loading-row"><span className="sa-loader"/>Loading profile charges…</div> : <><div className="sa-monthly-charge-note">These values are attached to this student’s monthly profile and are fetched into the published bill breakdown.</div><label className="sa-field"><span>Extras total (₹)</span><input type="number" min="0" step="0.01" value={studentChargesDialog.extrasTotal} onChange={event => setStudentChargesDialog(current => current ? { ...current, extrasTotal: event.target.value } : current)} required/></label><div className="sa-form-two"><label className="sa-field"><span>Fined days</span><input type="number" min="0" step="1" value={studentChargesDialog.fineDays} onChange={event => setStudentChargesDialog(current => current ? { ...current, fineDays: event.target.value } : current)} required/></label><label className="sa-field"><span>Fine amount (₹)</span><input type="number" min="0" step="0.01" value={studentChargesDialog.fineTotal} onChange={event => setStudentChargesDialog(current => current ? { ...current, fineTotal: event.target.value } : current)} required/></label></div></> }<div className="sa-modal-actions"><button type="button" className="sa-button sa-button-secondary" onClick={() => setStudentChargesDialog(null)} disabled={studentChargesDialog.saving}>Close</button><button className="sa-button sa-button-primary" disabled={studentChargesDialog.loading || studentChargesDialog.saving}>{studentChargesDialog.saving ? 'Saving…' : 'Save monthly charges'}</button></div></form></section></div>}
+      {studentBillDialog && (
+        <div className="sa-modal-overlay" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) setStudentBillDialog(null); }}>
+          <section className="sa-modal sa-student-bill-modal" role="dialog" aria-modal="true" aria-labelledby="student-bill-title">
+            <div className="sa-modal-heading"><span className="sa-control-icon is-violet"><Icon name="receipt"/></span><div><h2 id="student-bill-title">Student bill</h2><p>{studentBillDialog.student.full_name} · {studentBillDialog.student.account_number} · {studentBillDialog.student.hostels?.name || 'Hostel'}</p></div><button type="button" className="sa-modal-close" onClick={() => setStudentBillDialog(null)} aria-label="Close"><Icon name="close"/></button></div>
+            <label className="sa-field sa-student-bill-month"><span>Bill month</span><input type="month" value={studentBillDialog.month} onChange={event => setStudentBillDialog(current => current ? { ...current, month: event.target.value, data: null, loading: true, error: '' } : current)} required/></label>
+            <div className="sa-student-bill-body">
+              {studentBillDialog.loading && <div className="sa-loading-row"><span className="sa-loader"/>Loading published bill and adjustments…</div>}
+              {studentBillDialog.error && <div className="sa-form-error" role="alert">{studentBillDialog.error}</div>}
+              {!studentBillDialog.loading && studentBillDialog.data && <>
+                {studentBillSummary ? (
+                  <>
+                    <div className="sa-student-bill-total"><div><span>Total bill for {billMonthLabel(studentBillDialog.month)}</span><b>{money(studentBillSummary.total)}</b></div><StatusPill tone="green">Published</StatusPill></div>
+                    <div className="sa-student-bill-meta"><div><span>Billable days</span><b>{studentBillSummary.billableDays}</b></div><div><span>Bill status</span><b className="is-published">Published</b></div></div>
+                    <div className="sa-student-bill-lines">
+                      <div className="sa-student-bill-line is-heading"><span>Item</span><span>Amount</span></div>
+                      {studentBillSummary.fixedItems.map((item, index) => <div className="sa-student-bill-line" key={item.key || `${item.label}-${index}`}><span>{item.label}</span><b>{money(item.amount)}</b></div>)}
+                      <div className="sa-student-bill-line"><span>Mess Fee <small>({money(studentBillSummary.dailyRate)} × {studentBillSummary.billableDays} days)</small></span><b>{money(studentBillSummary.messFee)}</b></div>
+                      <div className="sa-student-bill-line"><span>Fine/adjustment days <small>({money(studentBillSummary.dailyRate)} × {formatSignedDayCount(studentBillSummary.adjustedDayDelta)})</small></span><b>{formatSignedMoney(studentBillSummary.fineDaysAmount)}</b></div>
+                      <div className="sa-student-bill-line"><span>Fine amount</span><b>{formatSignedMoney(studentBillSummary.fineAmount)}</b></div>
+                      <div className="sa-student-bill-line"><span>Extras total</span><b>{money(studentBillSummary.extrasTotal)}</b></div>
+                      <div className="sa-student-bill-line is-grand-total"><span>Total amount</span><b>{money(studentBillSummary.total)}</b></div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="sa-student-bill-total"><div><span>Total bill for {billMonthLabel(studentBillDialog.month)}</span><b>N/A</b></div><StatusPill tone="amber">{studentBillDialog.data.bill?.status === 'unpublished' ? 'Unpublished' : 'Not generated'}</StatusPill></div>
+                    <div className="sa-student-bill-meta"><div><span>Billable days</span><b>{studentBillableDays(studentBillDialog.data.meals, studentBillDialog.month)}</b></div><div><span>Bill status</span><b className="is-unpublished">{studentBillDialog.data.bill?.status === 'unpublished' ? 'Unpublished' : 'Not generated'}</b></div></div>
+                    <p className="sa-student-bill-note">{studentBillDialog.data.bill ? 'This bill has not been published to students yet.' : 'No bill has been created for this month.'}</p>
+                  </>
+                )}
+                <StudentFineAdjustmentList data={studentBillDialog.data}/>
+              </>}
+            </div>
+            <div className="sa-modal-actions"><button type="button" className="sa-button sa-button-secondary" onClick={() => setStudentBillDialog(null)}>Close</button></div>
+          </section>
+        </div>
+      )}
 
       {billModal?.kind === 'create' && <div className="sa-modal-overlay" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !billBusy) setBillModal(null); }}><section className="sa-modal sa-bill-create-modal" role="dialog" aria-modal="true" aria-labelledby="bill-create-title"><div className="sa-modal-heading"><span className="sa-control-icon is-green"><Icon name="receipt"/></span><div><h2 id="bill-create-title">Create bill</h2><p>{billMonthLabel(billMonth)} · {selectedTenant?.name || 'Selected group'}</p></div><button type="button" className="sa-modal-close" disabled={billBusy} onClick={() => setBillModal(null)} aria-label="Close"><Icon name="close"/></button></div><label className="sa-field"><span>Hostel</span><select value={billCreateHostel} onChange={event => setBillCreateHostel(event.target.value)} required><option value="">Select hostel</option>{hostelsWithoutBill.map(hostel => <option key={hostel.id} value={hostel.id}>{hostel.name}</option>)}</select></label><p className="sa-bill-create-note">A new bill starts unpublished with the default fixed amount fields. You can edit it before publishing.</p><div className="sa-modal-actions"><button type="button" className="sa-button sa-button-secondary" onClick={() => setBillModal(null)} disabled={billBusy}>Cancel</button><button type="button" className="sa-button sa-button-primary" onClick={createBill} disabled={billBusy || !billCreateHostel}>{billBusy ? 'Creating…' : 'Create bill'}</button></div></section></div>}
 
