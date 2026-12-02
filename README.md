@@ -28,3 +28,7 @@ Create the super-admin user in Supabase Auth and set its app metadata to `{"role
 The student dashboard supports the previous, current, and next month. New student records receive default meal rows for the supported date range. A monthly database job removes meal-day and mess-calendar rows older than the previous month. The retained boundary day preserves adjacent leave calculations. Admins can delete meal data for a selected month; the student account and audit history remain.
 
 Super admins can prepare and publish a monthly bill for each hostel. A published bill combines fixed items and a daily mess rate with each student's extras and fines. Students see the total and breakdown for published bill months. Billing tables start empty and do not change existing student or meal records.
+
+## Fine management (version 4.3.7)
+
+Mess admins can create, assign, publish, unpublish, and remove hostel-scoped monthly fine adjustments for days or amounts. Students see published adjustments assigned to them in their month summary and bill. The Days Download page includes final billable days and fine totals in its exports. The `mess_fines` and `mess_fine_students` tables are added by migration `202612020001_fine_management.sql`; the migration creates no student, user, meal, or fine records.

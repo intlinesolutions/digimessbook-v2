@@ -125,8 +125,21 @@ function pdfText(x, y, value, size = 7, color = '0.20 0.28 0.22') {
   return `BT /F1 ${size} Tf ${color} rg 1 0 0 1 ${x} ${y} Tm <${asciiPdfText(value)}> Tj ET\n`;
 }
 
-function createPdfBlob({ title, subtitle, headers, rows }) {
-  const widths = [70, 52, 205, 70, 55, 135, 48, 58, 80];
+function createPdfBlob({ title, subtitle, headers, rows, headerLabel = 'DigiMessBook | Days Download' }) {
+  const availableWidth = 774;
+  const weights = headers.map(header => {
+    const label = String(header).toLowerCase();
+    if (label.includes('name')) return 2.35;
+    if (label.includes('account') || label.includes('admission')) return 1.15;
+    if (label.includes('department') || label.includes('hostel')) return 1.1;
+    if (label.includes('amount') || label.includes('extras')) return 1.2;
+    if (label.includes('adjustment') || label.includes('days')) return 1;
+    if (label.includes('room')) return .75;
+    return .9;
+  });
+  const weightTotal = weights.reduce((sum, value) => sum + value, 0) || 1;
+  const widths = weights.map(weight => availableWidth * weight / weightTotal);
+  const textSize = headers.length > 9 ? 5 : headers.length > 6 ? 5.5 : 6;
   const margin = 34;
   const pageSize = 42;
   const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
@@ -142,29 +155,30 @@ function createPdfBlob({ title, subtitle, headers, rows }) {
     const contentId = pageId + 1;
     pageIds.push(pageId);
     const pageRows = rows.slice(page * pageSize, (page + 1) * pageSize);
-    let content = pdfText(margin, 562, 'DigiMessBook | Days Download', 14, '0.10 0.25 0.16');
+    let content = pdfText(margin, 562, headerLabel, 14, '0.10 0.25 0.16');
     content += pdfText(margin, 544, title, 9);
     content += pdfText(margin, 531, subtitle, 7, '0.35 0.40 0.36');
     content += pdfText(730, 562, `Page ${page + 1} / ${pageCount}`, 7, '0.35 0.40 0.36');
     content += 'q 0.91 0.94 0.91 rg 34 508 774 15 re f Q\n';
     let x = margin;
     headers.forEach((header, index) => {
-      content += pdfText(x + 2, 513, header, 6, '0.18 0.28 0.20');
+      content += pdfText(x + 2, 513, header, textSize, '0.18 0.28 0.20');
       x += widths[index];
     });
     pageRows.forEach((row, rowIndex) => {
       const y = 495 - rowIndex * 11;
       x = margin;
       row.forEach((value, columnIndex) => {
-        const maxCharacters = Math.max(4, Math.floor((widths[columnIndex] - 4) / 3.4));
+        const maxCharacters = Math.max(4, Math.floor((widths[columnIndex] - 4) / (textSize * .52)));
         const text = String(value ?? '');
         const clipped = text.length > maxCharacters ? `${text.slice(0, maxCharacters - 1)}…` : text;
-        content += pdfText(x + 2, y, clipped, 6);
+        content += pdfText(x + 2, y, clipped, textSize);
         x += widths[columnIndex];
       });
       content += `q 0.90 0.93 0.90 RG 0.35 w 34 ${y - 4} m 808 ${y - 4} l S Q\n`;
     });
-    content += pdfText(margin, 20, `Showing ${rows.length} filtered students | ${title}`, 6, '0.42 0.48 0.43');
+    const studentCount = rows.at(-1)?.[0] === 'TOTAL' ? rows.length - 1 : rows.length;
+    content += pdfText(margin, 20, `Showing ${studentCount} filtered students | totals included | ${title}`, 6, '0.42 0.48 0.43');
     objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>`);
     objects.push(`<< /Length ${content.length} >>\nstream\n${content}endstream`);
   }
@@ -198,6 +212,6 @@ export function downloadDaysExcel({ filename, headers, rows }) {
   saveBlob(excelBlob(headers, rows), filename);
 }
 
-export function downloadDaysPdf({ filename, title, subtitle, headers, rows }) {
-  saveBlob(createPdfBlob({ title, subtitle, headers, rows }), filename);
+export function downloadDaysPdf({ filename, title, subtitle, headers, rows, headerLabel }) {
+  saveBlob(createPdfBlob({ title, subtitle, headers, rows, headerLabel }), filename);
 }

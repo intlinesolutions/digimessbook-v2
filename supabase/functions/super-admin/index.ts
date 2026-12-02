@@ -620,7 +620,7 @@ async function handle(request: Request) {
     });
     return reply({ ok: true });
   }
-  if (action === 'student-charges-get') {
+  if (action === 'student-month-bill') {
     await tenantExists(tenantId);
     const studentId = String(body.studentId || '');
     const month = billMonthDate(body.month);
@@ -628,10 +628,41 @@ async function handle(request: Request) {
       .eq('id', studentId).eq('tenant_id', tenantId).maybeSingle();
     if (studentError) throw studentError;
     if (!student) throw Object.assign(new Error('Student not found in the selected group.'), { status: 404 });
-    const { data, error } = await adminDb.from('student_monthly_charges')
-      .select('extras_total,fine_days,fine_total').eq('student_id', studentId).eq('bill_month', month).maybeSingle();
-    if (error) throw error;
-    return reply({ charges: data || { extras_total: 0, fine_days: 0, fine_total: 0 } });
+    const startDate = new Date(`${month}T00:00:00Z`);
+    const nextMonthDate = new Date(startDate);
+    nextMonthDate.setUTCMonth(nextMonthDate.getUTCMonth() + 1);
+    const endDate = new Date(nextMonthDate.getTime() - 86400000);
+    const mealStartDate = new Date(startDate);
+    mealStartDate.setUTCDate(mealStartDate.getUTCDate() - 1);
+    const mealEndDate = new Date(endDate);
+    mealEndDate.setUTCDate(mealEndDate.getUTCDate() + 1);
+    const [billResult, chargesResult, mealsResult, fineResult] = await Promise.all([
+      adminDb.from('monthly_bills').select('id,bill_month,status,published_fixed_items,published_daily_rate')
+        .eq('tenant_id', tenantId).eq('hostel_id', student.hostel_id).eq('bill_month', month).maybeSingle(),
+      adminDb.from('student_monthly_charges').select('extras_total,fine_days,fine_total')
+        .eq('tenant_id', tenantId).eq('student_id', studentId).eq('bill_month', month).maybeSingle(),
+      adminDb.from('meal_days').select('meal_date,meal_code').eq('student_id', studentId)
+        .gte('meal_date', mealStartDate.toISOString().slice(0, 10)).lte('meal_date', mealEndDate.toISOString().slice(0, 10))
+        .order('meal_date'),
+      adminDb.from('mess_fine_students')
+        .select('mess_fines!inner(id,fine_name,adjustment_type,adjustment_value,direction,bill_month,status,created_at)')
+        .eq('student_id', studentId).eq('mess_fines.tenant_id', tenantId)
+        .eq('mess_fines.bill_month', month).eq('mess_fines.status', 'published'),
+    ]);
+    if (billResult.error) throw billResult.error;
+    if (chargesResult.error) throw chargesResult.error;
+    if (mealsResult.error) throw mealsResult.error;
+    if (fineResult.error) throw fineResult.error;
+    return reply({
+      bill: billResult.data || null,
+      charges: chargesResult.data || { extras_total: 0, fine_days: 0, fine_total: 0 },
+      meals: mealsResult.data || [],
+      fineAdjustments: (fineResult.data || []).map((row: any) => Array.isArray(row.mess_fines) ? row.mess_fines[0] : row.mess_fines)
+        .filter(Boolean).map((fine: any) => ({
+          id: fine.id, fineName: fine.fine_name, adjustmentType: fine.adjustment_type,
+          adjustmentValue: Number(fine.adjustment_value || 0), direction: fine.direction,
+        })),
+    });
   }
   if (action === 'student-charges-save') {
     await tenantExists(tenantId);

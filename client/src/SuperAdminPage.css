@@ -563,8 +563,43 @@
 .sa-bill-danger-actions, .sa-bill-primary-actions { display: flex; align-items: center; gap: 7px; }
 .sa-button-small { min-height: 34px; padding: 0 10px; font-size: 9px !important; }
 .sa-students-card .sa-table td:last-child { width: 162px !important; }
-.sa-student-charges-modal { width: min(100%, 460px); }
-.sa-monthly-charge-note { padding: 10px; border: 1px solid #e8eee6; border-radius: 8px; background: #f7faf5; color: #768478; font-size: 9px; line-height: 1.5; }
+.sa-student-bill-modal { width: min(100%, 620px); }
+.sa-student-bill-month { margin-bottom: 13px; }
+.sa-student-bill-body { display: grid; gap: 11px; }
+.sa-student-bill-total { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px; border: 1px solid #e2ece0; border-radius: 10px; background: #f7fbf5; }
+.sa-student-bill-total > div { display: grid; gap: 4px; }
+.sa-student-bill-total > div > span { color: #7c8b7e; font-size: 9px; }
+.sa-student-bill-total > div > b { color: #2e5438; font-size: 18px; }
+.sa-student-bill-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.sa-student-bill-meta > div { display: grid; gap: 5px; padding: 10px; border: 1px solid #e7ede6; border-radius: 8px; background: #fff; }
+.sa-student-bill-meta span { color: #879389; font-size: 9px; }
+.sa-student-bill-meta b { color: #405748; font-size: 11px; }
+.sa-student-bill-meta b.is-published { color: #3d7848; }
+.sa-student-bill-meta b.is-unpublished { color: #9a722b; }
+.sa-student-bill-lines { display: grid; overflow: hidden; border: 1px solid #e7ede6; border-radius: 10px; background: #fff; }
+.sa-student-bill-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 11px; border-bottom: 1px solid #edf1ed; }
+.sa-student-bill-line > span { display: grid; min-width: 0; gap: 2px; color: #516056; font-size: 10px; }
+.sa-student-bill-line small { color: #8b978d; font-size: 8px; }
+.sa-student-bill-line > b { flex: 0 0 auto; color: #405547; font-size: 10px; font-weight: 650; text-align: right; white-space: nowrap; }
+.sa-student-bill-line.is-heading { background: #f7faf6; color: #829084; font-size: 9px; font-weight: 700; }
+.sa-student-bill-line.is-heading > span { color: #829084; font-size: 9px; font-weight: 700; }
+.sa-student-bill-line.is-grand-total { border-bottom: 0; background: #eff8e9; }
+.sa-student-bill-line.is-grand-total > span, .sa-student-bill-line.is-grand-total > b { color: #294a33; font-weight: 750; }
+.sa-student-bill-note { margin: 0; padding: 11px; border: 1px solid #edf0ed; border-radius: 8px; color: #77847a; font-size: 10px; }
+.sa-student-adjustments { overflow: hidden; border: 1px solid #e5ece4; border-radius: 10px; background: #fff; }
+.sa-student-adjustments > summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 12px; color: #405748; cursor: pointer; font-size: 10px; font-weight: 700; list-style: none; }
+.sa-student-adjustments > summary::-webkit-details-marker { display: none; }
+.sa-student-adjustments > summary::after { width: 7px; height: 7px; margin-left: auto; border-right: 1.5px solid #718275; border-bottom: 1.5px solid #718275; content: ''; transform: rotate(45deg); transition: transform 120ms ease; }
+.sa-student-adjustments[open] > summary::after { transform: rotate(225deg); }
+.sa-student-adjustments > summary small { color: #879389; font-size: 8px; font-weight: 550; }
+.sa-student-adjustment-list { display: grid; border-top: 1px solid #edf1ed; }
+.sa-student-adjustment-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 11px; border-bottom: 1px solid #f0f3ef; }
+.sa-student-adjustment-row:last-child { border-bottom: 0; }
+.sa-student-adjustment-row > span { display: grid; min-width: 0; gap: 3px; color: #526157; font-size: 9px; }
+.sa-student-adjustment-row > span small { color: #89968b; font-size: 8px; }
+.sa-student-adjustment-row > b { flex: 0 0 auto; color: #3e7549; font-size: 9px; text-align: right; }
+.sa-student-adjustment-row.is-legacy > b { color: #7a6e4f; }
+.sa-student-adjustment-list > p { margin: 0; padding: 13px; color: #879288; font-size: 9px; text-align: center; }
 
 @media (max-width: 560px) {
   .sa-page-heading .sa-heading-actions { align-items: stretch; }
@@ -573,6 +608,7 @@
   .sa-bill-month-menu { right: auto; left: 0; width: min(260px, calc(100vw - 42px)); }
   .sa-bills-card-heading { padding: 11px; }
   .sa-bill-editor-modal { max-height: 91vh; }
+  .sa-student-bill-modal { max-height: 91vh; padding: 17px; }
   .sa-bill-meta-grid { grid-template-columns: 1fr 1fr; }
   .sa-bill-expense-section { padding: 11px; }
   .sa-bill-item-row { grid-template-columns: minmax(0, 1fr) minmax(90px, .55fr) 27px; gap: 5px; }
